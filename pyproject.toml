@@ -1,0 +1,17 @@
+[project]
+name = "vibebuddy"
+version = "0.1.0"
+description = "Local, always-listening voice assistant with web search"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "numpy",
+    "aiohttp",
+    "webrtcvad-wheels",
+    "mlx-whisper",
+    "ollama>=0.5",
+    "ddgs",
+    "kokoro-onnx",
+    "sherpa-onnx",
+    "pywebview",
+    "trafilatura>=2.4.0",
+]

@@ -1,0 +1,93 @@
+# VibeBuddy
+
+A voice assistant that runs on your Mac. You name it whatever you like. It's always listening, so you just talk, and you can talk over it at any time. It speaks Hindi, Hinglish, English and other languages, learns your voice and your words, and can search the web. It comes as a Mac app with a shadcn/ui + Magic UI interface.
+
+```
+mic (echo-cancelled, in the app window) ──► vibebuddy.py
+   VAD → voice check (sherpa-onnx) → Whisper turbo (re-check: large-v3) → Ollama qwen3:8b
+   (+ web_search, get_weather, remember_word) → Kokoro TTS, with pronunciation chosen per script
+speakers ◄─────────────────────────────────────────────────────────────────────────────┘
+```
+
+Everything runs on your Mac except web search (Yahoo, Bing, Google and others through `ddgs`) and weather (Open-Meteo, no key needed).
+
+## Run
+
+**Native Mac app (recommended)**
+
+```sh
+./scripts/make_native_app.sh --install   # builds the SwiftUI app in mac/ and installs it to /Applications
+```
+
+A native Swift app that shows the same interface as the browser version, so it looks identical. It adds a menu-bar icon (it keeps listening when you close the window), a global mute shortcut (⌃⌥Space), and Start at Login. It starts the Python engine (`vibebuddy.py`) itself, so features, settings and chats are shared with the web UI. It needs only the Xcode Command Line Tools to build. Ollama must be running; allow microphone access when macOS asks.
+
+**Web-view Mac app**
+
+```sh
+./scripts/make_mac_app.sh --install      # the older window around the web UI
+```
+
+Both apps run this folder in place, so Python changes apply the next time you open them. Rebuild the native app after changing `mac/`, or if you move the folder. Logs go to `~/Library/Logs/VibeBuddy/server.log`.
+
+**In a browser**
+
+```sh
+uv run vibebuddy.py        # opens http://localhost:8765
+```
+
+## Features
+
+Every feature has a switch under **Settings → Features**:
+
+| Switch | What it does |
+|---|---|
+| Web search | Asks several search engines at once and uses whichever answer first with relevant results. Engines that keep failing are rested for a while. Questions about news, current office holders, prices, scores and releases are looked up *before* it answers, so it doesn't answer from out-of-date memory |
+| Read the top pages | Opens the best results and keeps the paragraphs that match your question, instead of relying on snippets |
+| Live weather | Current weather and a 3-day forecast from Open-Meteo. Set a home city under Settings → You for "what's the weather?" |
+| “Let me look that up” | Says something while searching |
+| Personality | Warm and playful, with opinions and favourites, and consistent about what it said earlier. Off: a neutral assistant |
+| Greeting | Says hi when you press Start |
+| Your assistant's name | Call it anything (**Settings → Features**, top). It answers to that name, introduces itself with it, and saying the name while it talks stops it. New installs start as “Buddy” |
+| Learn words by voice | “Buddy, remember the name …” (use your assistant's name) saves the word |
+| Interrupt by talking | Talk while it's speaking to cut it off |
+| Smart interruptions | Pauses first, then carries on if it was just “mm-hmm”, “haan”, a cough or noise. Borrowed from LiveKit's false-interruption handling and Pipecat's minimum-words rule |
+| Indian pronunciation | Hindi words and Indian names are written in Devanagari, so the voice says them with an Indian accent |
+| Only answer my voice | Once it has learned your voice, it ignores other people, the TV and videos |
+| Keep learning my voice | Updates your voice print slightly each time it clearly hears you |
+| Ignore background noise | Silero VAD (the speech detector LiveKit and Pipecat use) must agree with webrtcvad before a sound counts as speech, so fans, traffic, keyboards and bangs never start a turn |
+| Remember our conversations | Every chat is saved in full as a file in `profile/chats/`. **Chats** (top right) lists them to reopen or delete, and **New chat** starts fresh. VibeBuddy gives the model the last 10 exchanges of the open chat. Off: new chats aren't saved |
+| Understands follow-ups | Before a live lookup, a follow-up is rewritten into a complete question using the conversation (as Perplexica does), which also fixes misheard words ("depot" after talking about GitHub becomes "repo"). Whisper also gets the last thing said as a hint |
+| GitHub trending | "Which repos are trending?" reads github.com/trending directly, so the assistant names real repos instead of "best repos" list articles |
+| Ignore distant voices | You talk close to the mic, so you are louder than the room. VibeBuddy learns your level and the room's (chatter, TV) and skips voices much quieter than you or barely above the room. The browser's auto-gain is off so this difference survives |
+| Ignore yawns and noises | Drops sighs, coughs, laughs and the made-up sentences Whisper produces from them, using Whisper's own confidence and a check for languages you never speak (short words are retried in your usual language first), and transcripts that loop ("13, 13, 13"). Also applied when you talk over the assistant |
+| Re-check when misheard | Repeat yourself or say “you misheard” / “galat suna”, and it re-listens with Whisper large-v3 |
+| Upgrade hearing automatically | After 3 corrections in one language, it uses large-v3 for that language from then on |
+
+Other settings:
+- **Reply language** (picker in the header): *Auto* matches whatever you speak. *Always English*, *Always Hindi*, *Always Hinglish* and others are hard rules, checked sentence by sentence, and a reply in the wrong language is regenerated.
+- **Settings → Sound**: voice (Indian or American), speaking speed, and how long a pause ends your turn.
+- **Settings → You**: teach your voice (read 3 sentences), your word list, and re-check stats.
+
+## Your data
+
+Everything personal is kept in `profile/`, which git ignores:
+- `voice.npy`: your voice print.
+- `words.json`: your names and words.
+- `settings.json`: your switches.
+- `corrections/`: each misheard clip as a `.wav`, plus `log.jsonl` with the fast and accurate transcripts. You can use these later to fine-tune Whisper on your voice.
+
+## Developing the UI
+
+```sh
+cd web && npm run dev      # http://localhost:5173, with vibebuddy.py running
+npm run build              # updates web/dist, which the app and vibebuddy.py serve
+```
+
+Main files:
+- `web/src/App.tsx`: layout.
+- `web/src/components/settings.tsx`: the Settings panel.
+- `web/src/lib/buddy.ts`: mic, playback and the WebSocket connection.
+
+## Command-line flags
+
+`--llm`, `--whisper`, `--better-whisper`, `--voice`, `--speed`, `--silence-ms`, `--barge-in-ms`, `--barge-in-db`, `--voice-threshold`, `--port`, `--no-browser`. Run `uv run vibebuddy.py --help` for details. The Settings panel overrides `--voice`, `--speed` and `--silence-ms` once you change them there.

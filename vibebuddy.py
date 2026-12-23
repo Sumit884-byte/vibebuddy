@@ -1,0 +1,2113 @@
+"""VibeBuddy: a local voice assistant with web search and a browser UI.
+
+The browser owns the mic and speakers (so its echo cancellation lets you talk over the assistant);
+this server does everything else:
+
+  browser mic (16 kHz int16) -> WebRTC VAD -> MLX Whisper -> Ollama (+ web_search) -> Kokoro
+  -> browser speakers (24 kHz float32)
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import collections
+import concurrent.futures
+import datetime as dt
+import difflib
+import json
+import os
+import queue
+import re
+import struct
+import sys
+import threading
+import time
+import urllib.request
+import wave
+import webbrowser
+from pathlib import Path
+
+import numpy as np
+
+import search
+import webrtcvad
+from aiohttp import WSMsgType, web
+
+ROOT = Path(__file__).parent
+MODELS_DIR = ROOT / "models"
+WEB_DIST = ROOT / "web" / "dist"
+# Your voice print, word list and correction logs (stays on this Mac).
+PROFILE_DIR = Path(os.environ.get("VIBEBUDDY_PROFILE") or ROOT / "profile")
+SPEAKER_MODEL = "wespeaker_en_voxceleb_resnet34.onnx"
+SPEAKER_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+               "speaker-recongition-models/" + SPEAKER_MODEL)
+
+SILERO_MODEL = "silero_vad.onnx"
+SILERO_URL = "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/" + SILERO_MODEL
+
+DEBUG = bool(os.environ.get("VIBEBUDDY_DEBUG"))
+SAMPLE_RATE = 16000
+FRAME_MS = 30
+FRAME_BYTES = SAMPLE_RATE * FRAME_MS // 1000 * 2  # 480 int16 samples
+
+KOKORO_FILES = {
+    "kokoro-v1.0.onnx": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx",
+    "voices-v1.0.bin": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
+}
+
+# Whisper likes to "hear" these in silence or noise.
+HALLUCINATIONS = {
+    "", "you", "thank you", "thanks", "thanks for watching", "thank you for watching",
+    "bye", "uh", "um", "hmm",
+}
+
+
+# Yawns, sighs, laughs and coughs come out as these (or as made-up sentences, see below).
+INTERJECTION = re.compile(r"^(?:\W*(?:a+h*|o+h*|u+h*|e+h*|h+[mu]+|m+h*|huh|ugh+|ha+h*|he+h*|"
+                          r"yawn\w*|sigh\w*|cough\w*|laugh\w*|haan+|achha+)\W*)+$", re.I)
+
+
+# Calling the assistant: "hello hello hello", "Buddy Buddy".
+GREETINGS = {"hello", "hi", "hey", "hii", "helo", "namaste", "suno", "oye"}
+
+# The user names their assistant (setting "assistant_name"). Its name works like a greeting
+# and a stop word: saying it is calling it, and saying it while it talks stops it.
+DEFAULT_NAME = "Buddy"
+ASSISTANT = {"name": DEFAULT_NAME, "words": {DEFAULT_NAME.lower()}}
+
+
+def set_assistant_name(name: str) -> None:
+    ASSISTANT["name"] = name
+    ASSISTANT["words"] = set(re.findall(r"\w+", name.lower()))
+
+
+def assistant_name() -> str:
+    return ASSISTANT["name"]
+
+# People do say these three times in a row ("very very very good").
+EMPHASIS = {"very", "really", "so", "too", "much", "more", "ha", "go", "come", "please",
+            "bahut", "jaldi", "bilkul", "बहुत", "जल्दी"}
+
+
+def repeating(text: str) -> bool:
+    """Whisper loops on noise: '13, 13, 13', 'take an arm and take an arm and ...',
+    'it will be enough, it will be enough'. Repeating stop words ('stop stop') is real."""
+    words = re.findall(r"\w+", text.lower())
+    if not words or all(w in STOP_WORDS or w in BACKCHANNEL or w in GREETINGS or w in ASSISTANT["words"]
+                         for w in words):
+        return False
+    for n in range(1, 7):  # the same 1-6 word phrase three times in a row
+        for i in range(len(words) - 3 * n + 1):
+            if words[i:i + n] == words[i + n:i + 2 * n] == words[i + 2 * n:i + 3 * n] \
+                    and not (n == 1 and words[i] in EMPHASIS):
+                return True
+    for n in range(1, len(words) // 2 + 1):  # the whole thing is one phrase said twice or more
+        if len(words) % n == 0 and words == words[:n] * (len(words) // n):
+            return True
+    return False
+
+
+def heard_noise(text: str, q: dict, lang: str, known: set[str], voiced_secs: float) -> str:
+    """Why a transcript is probably a yawn, sigh or noise rather than words ('' = it's speech).
+
+    Uses Whisper's own confidence the way faster-whisper and WhisperLive do (no-speech
+    probability, average log-probability, compression ratio), plus a language check: a short,
+    unsure sentence in a language you never speak is almost always made up from a sound.
+    """
+    if INTERJECTION.match(text):
+        return "just a sound"
+    logprob, no_speech, ratio = q.get("logprob", 0), q.get("no_speech", 0), q.get("ratio", 1)
+    if logprob != logprob:  # NaN: Whisper couldn't score it at all
+        return "unreadable"
+    if no_speech > 0.6 and logprob < -0.6:
+        return f"no speech ({no_speech:.2f})"
+    if logprob < -1.0:
+        return f"very unsure ({logprob:.2f})"
+    if ratio > 2.4:
+        return f"repeating itself ({ratio:.1f})"
+    if repeating(text):
+        return "repeating itself"
+    if lang not in known:
+        words = len(text.split())
+        if logprob < -0.45 or words <= 6 or voiced_secs < 2.0:
+            return f"unexpected language {lang!r} ({logprob:.2f}, {words} words)"
+    return ""
+
+
+# Talking over the assistant with only these (back-channel words) doesn't stop it.
+BACKCHANNEL = {
+    "yeah", "yes", "yep", "yup", "ok", "okay", "uh", "huh", "uh-huh", "mhm", "mm", "mmm", "hmm",
+    "right", "sure", "cool", "nice", "wow", "oh", "ah", "aha", "i", "see", "got", "it", "alright",
+    "great", "good", "true", "exactly", "totally",
+    # Hindi / Hinglish
+    "haan", "han", "ha", "acha", "accha", "achha", "theek", "thik", "hai", "ji", "hmm",
+    "हाँ", "हां", "हा", "अच्छा", "ठीक", "है", "जी", "हम्म", "ओके", "सही",
+}
+# Any of these stops her, even alone.
+STOP_WORDS = {"stop", "wait", "pause", "hold", "no", "shut", "enough", "quiet", "sorry",
+              "ruko", "ruk", "bas", "nahi", "suno", "रुको", "रुक", "बस", "नहीं", "सुनो"}
+
+
+def is_real_interruption(text: str, voiced_secs: float) -> bool:
+    """Ideas borrowed from LiveKit (min duration/words, resume after a false interruption)
+    and Pipecat (minimum-words interruption strategy)."""
+    if text.lower().strip(" .!?,") in HALLUCINATIONS:
+        return False
+    words = re.findall(r"[a-z'\u0900-\u0963\u0966-\u097F]+", text.lower())
+    if any(w in STOP_WORDS or w in ASSISTANT["words"] for w in words):
+        return True
+    if voiced_secs < 0.7:  # too short to be a real sentence: a cough, "uh-huh", echo
+        return False
+    return len(words) >= 2 and not all(w in BACKCHANNEL for w in words)
+
+
+# Common Hindi words typed in Latin letters: a sign the user is writing Hinglish.
+HINGLISH_WORDS = {
+    "kya", "hai", "hain", "aaj", "kal", "bhai", "yaar", "mujhe", "mera", "meri", "tum", "tera",
+    "aap", "kaise", "kaisa", "kar", "karo", "kro", "nahi", "nahin", "haan", "kyun", "kyu", "acha",
+    "accha", "theek", "thik", "batao", "bata", "kuch", "bahut", "abhi", "chahiye", "wala", "wali",
+    "hoon", "hu", "ho", "raha", "rahi", "sab", "koi", "kaun", "kahan", "kitna", "banau", "dekh",
+}
+
+
+# Reply languages you can lock from the UI. "auto" follows whatever you speak.
+REPLY_LANGUAGES = {
+    "auto": "Auto (match me)", "en": "English", "hi": "Hindi", "hinglish": "Hinglish",
+    "ta": "Tamil", "te": "Telugu", "bn": "Bengali", "mr": "Marathi", "gu": "Gujarati",
+    "pa": "Punjabi", "kn": "Kannada", "ml": "Malayalam", "es": "Spanish", "fr": "French",
+}
+
+
+def locked_language_note(code: str) -> str:
+    """A hard rule for a reply language you picked in the UI."""
+    if code == "en":
+        return ("HARD RULE: reply only in English, whatever language the user speaks. Write "
+                "everything in Latin letters, including Indian names. Never use Hindi words.")
+    if code == "hi":
+        return ("HARD RULE: reply only in Hindi, in Devanagari, whatever language the user "
+                "speaks. Use English words only for things with no common Hindi word.")
+    if code == "hinglish":
+        return ("HARD RULE: reply only in casual Hinglish, whatever language the user speaks: "
+                "Hindi words in Devanagari, English words in Latin letters.")
+    name = REPLY_LANGUAGES[code]
+    return (f"HARD RULE: reply only in {name}, in its native script, whatever language the "
+            f"user speaks.")
+
+
+def language_note(text: str, heard_lang: str | None) -> str:
+    """A one-line instruction telling the LLM which language to answer in."""
+    return _language_note(text, heard_lang) + (
+        " Follow this for this reply even if your earlier replies were in another language.")
+
+
+def _language_note(text: str, heard_lang: str | None) -> str:
+    if re.search(r"[\u0900-\u097F]", text) or heard_lang == "hi":
+        return ("The user is speaking Hindi or Hinglish. Reply the same way, mirroring their "
+                "mix: Hindi words in Devanagari, English words like movie, plan, help in Latin "
+                "letters.")
+    words = set(re.findall(r"[a-z]+", text.lower()))
+    if len(words & HINGLISH_WORDS) >= 2:
+        return ("The user is writing Hinglish in Latin letters. Reply in casual Hinglish, "
+                "with Hindi words in Devanagari and English words in Latin letters.")
+    if heard_lang and heard_lang != "en":
+        from mlx_whisper.tokenizer import LANGUAGES
+        name = LANGUAGES.get(heard_lang, heard_lang).title()
+        return f"The user is speaking {name}. Reply only in {name}, in its native script."
+    if heard_lang == "en" or re.fullmatch(r"[\x00-\x7F]*", text):
+        return ("The user is speaking English. Reply in English; write only Indian names "
+                "(people, places, foods) in Devanagari.")
+    return "Reply in the same language as the user's last message, in its native script."
+
+
+# Nudges Whisper to write fillers as fillers ("mm-hmm") instead of inventing words.
+FILLER_PROMPT = "Umm, mm-hmm, uh-huh, yeah, okay."
+
+
+def log(who: str, msg: str) -> None:
+    print(f"\033[2m[{who}]\033[0m {msg}", flush=True)
+
+
+class Settings:
+    """Every feature is a switch. Saved in profile/settings.json; changes apply instantly."""
+
+    DEFAULTS = {
+        # conversation
+        "web_search": True,          # look things up on the web
+        "search_filler": True,       # say "let me look that up" while searching
+        "read_pages": True,          # open the top results and read them, not just snippets
+        "weather": True,             # live weather from Open-Meteo
+        "remember_chat": True,       # keep the conversation across restarts
+        "home_city": "",             # where "what's the weather" means
+        "personality": True,         # opinions, favourites, warm and playful
+        "greeting": True,            # say hi when you press Start
+        "learn_words": True,         # "remember the name ..." saves words
+        "assistant_name": DEFAULT_NAME,  # whatever the user calls their assistant
+        # talking over the assistant
+        "talk_over": True,           # you can interrupt her by talking
+        "smart_interrupt": True,     # pause first, resume if it was just "mm-hmm" or noise
+        # language
+        "reply_language": "auto",    # auto = match you, or a hard rule
+        "indian_pronunciation": True,  # Hindi words and Indian names in an Indian accent
+        # your voice
+        "voice_lock": True,          # once learned, only respond to your voice
+        "adapt_voice": True,         # keep getting used to your voice
+        # hearing
+        "ignore_noise": True,        # ignore yawns, sighs, coughs and made-up transcripts
+        "clean_hearing": True,       # Silero VAD: only real speech starts a turn
+        "close_talk": True,          # ignore distant voices: chatter, TV, people nearby
+        "recheck_misheard": True,    # re-listen with the accurate model when misheard
+        "auto_upgrade": True,        # use the accurate model where she keeps mishearing
+        # sound
+        "voice": "hf_alpha",
+        "speed": 1.1,
+        "silence_ms": 700,
+    }
+
+    def __init__(self, overrides: dict):
+        self.path = PROFILE_DIR / "settings.json"
+        saved = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.values = {**self.DEFAULTS, **overrides, **saved}
+        set_assistant_name(self.values["assistant_name"])
+
+    def __getitem__(self, key: str):
+        return self.values[key]
+
+    def update(self, changes: dict) -> dict:
+        applied = {}
+        for key, value in changes.items():
+            if key not in self.DEFAULTS:
+                continue
+            default = self.DEFAULTS[key]
+            if isinstance(default, bool):
+                value = bool(value)
+            elif isinstance(default, (int, float)):
+                value = type(default)(value)
+            elif key == "reply_language" and value not in REPLY_LANGUAGES:
+                continue
+            elif key == "voice" and not re.fullmatch(r"[a-z]{2}_[a-z]+", str(value)):
+                continue
+            elif key == "home_city":
+                value = " ".join(str(value).split())[:80]
+            elif key == "assistant_name":
+                value = " ".join(str(value).split())[:30]
+                if not value:
+                    continue
+                set_assistant_name(value)
+            self.values[key] = value
+            applied[key] = value
+        PROFILE_DIR.mkdir(exist_ok=True)
+        saved = {k: v for k, v in self.values.items() if v != self.DEFAULTS[k]}
+        self.path.write_text(json.dumps(saved, indent=1, ensure_ascii=False))
+        return applied
+
+
+def ensure_model(name: str, url: str) -> Path:
+    MODELS_DIR.mkdir(exist_ok=True)
+    path = MODELS_DIR / name
+    if not path.exists():
+        log("setup", f"downloading {name} (one time)...")
+        tmp = path.with_suffix(".part")
+        urllib.request.urlretrieve(url, tmp)
+        tmp.rename(path)
+    return path
+
+
+# ------------------------------------------------------------- your profile
+
+class VoiceID:
+    """Learns your voice once, then tells your speech apart from the TV, other people
+    and the assistant's own echo. Every confident match nudges the voice print, so it keeps
+    getting used to you."""
+
+    ENROLL_CLIPS = 3
+    SENTENCES = [
+        "Hi {name}, this is my voice. Please remember how I sound.",
+        "आज मौसम कैसा है? Tell me something interesting about the world.",
+        "Play some music, set a timer, and remind me to call home later.",
+    ]
+
+    def __init__(self, threshold: float, settings: Settings):
+        import sherpa_onnx
+
+        self.settings = settings
+        cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+            model=str(ensure_model(SPEAKER_MODEL, SPEAKER_URL)), num_threads=2)
+        self.extractor = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
+        self.threshold = threshold
+        self.path = PROFILE_DIR / "voice.npy"
+        self.profile = np.load(self.path) if self.path.exists() else None
+        self.enrolling: list[np.ndarray] | None = None
+        self.lock = threading.Lock()
+        self._last_save = 0.0
+
+    @property
+    def enrolled(self) -> bool:
+        return self.profile is not None
+
+    def embed(self, audio: np.ndarray) -> np.ndarray:
+        with self.lock:
+            stream = self.extractor.create_stream()
+            stream.accept_waveform(SAMPLE_RATE, audio)
+            stream.input_finished()
+            e = np.array(self.extractor.compute(stream), dtype=np.float32)
+        return e / (np.linalg.norm(e) + 1e-9)
+
+    def check(self, audio: np.ndarray, voiced_secs: float) -> tuple[bool, float]:
+        """Is this you? Returns (yes, similarity). Everyone passes until you enroll."""
+        if self.profile is None or not self.settings["voice_lock"]:
+            return True, 1.0
+        e = self.embed(audio)
+        sim = float(e @ self.profile)
+        threshold = self.threshold - (0.07 if voiced_secs < 1.0 else 0.0)  # short = noisier
+        if sim < threshold and len(audio) >= SAMPLE_RATE * 2.5:
+            # With chatter going on, your words get glued to other voices in one clip.
+            # Check 1.5 s slices: if one is clearly you (stricter bar), it's you.
+            win, hop = int(SAMPLE_RATE * 1.5), int(SAMPLE_RATE * 0.75)
+            best = max(float(self.embed(audio[i:i + win]) @ self.profile)
+                       for i in range(0, len(audio) - win + 1, hop))
+            if best >= threshold + 0.1:
+                return True, best
+        if sim >= 0.6 and voiced_secs >= 1.5 and self.settings["adapt_voice"]:
+            # Clearly you: get a little more used to you.
+            p = 0.97 * self.profile + 0.03 * e
+            self.profile = p / np.linalg.norm(p)
+            if time.monotonic() - self._last_save > 30:
+                self._save()
+        return sim >= threshold, sim
+
+    def start_enroll(self) -> None:
+        self.enrolling = []
+
+    def add_enroll_clip(self, audio: np.ndarray, voiced_secs: float) -> tuple[int, bool, str]:
+        """Returns (clips so far, finished, problem)."""
+        if voiced_secs < 1.5:
+            return len(self.enrolling), False, "That was a bit short. Please read the whole sentence."
+        self.enrolling.append(self.embed(audio))
+        if len(self.enrolling) < self.ENROLL_CLIPS:
+            return len(self.enrolling), False, ""
+        p = np.mean(self.enrolling, axis=0)
+        self.profile = p / np.linalg.norm(p)
+        self.enrolling = None
+        self._save()
+        return self.ENROLL_CLIPS, True, ""
+
+    def forget(self) -> None:
+        self.profile = None
+        self.enrolling = None
+        self.path.unlink(missing_ok=True)
+
+    def _save(self) -> None:
+        PROFILE_DIR.mkdir(exist_ok=True)
+        np.save(self.path, self.profile)
+        self._last_save = time.monotonic()
+
+
+MISHEARD = re.compile(
+    r"misheard|mis-heard|mishear|heard (me )?wrong|didn'?t (hear|get|catch) (me|that|it)|"
+    r"not what i (said|meant)|that'?s not what|i said|no,? i (said|meant)|listen again|"
+    r"wrong(ly)? (heard|understood)|galat (suna|samjha|samjhi)|maine (ye|yeh|aisa) (nahi|nhi) "
+    r"(bola|kaha)|गलत सुना|गलत समझ|मैंने (ये|यह|ऐसा) नहीं (बोला|कहा)|दोबारा सुनो",
+    re.I)
+
+
+def _norm(text: str) -> str:
+    return " ".join(re.findall(r"[\w']+", text.lower()))
+
+
+ARABIC_SCRIPT = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]")
+
+
+def foreign_script(text: str) -> bool:
+    """Urdu/Arabic/Persian script: Whisper's way of writing Hindi it thought was Urdu."""
+    return bool(ARABIC_SCRIPT.search(text))
+
+
+class Hearing:
+    """Notices when the assistant misheard you (you say so, or you repeat yourself), re-checks the
+    audio with a slower, more accurate Whisper model, logs both transcripts with the audio,
+    and switches to the better model for a language once it keeps helping there."""
+
+    UPGRADE_AFTER = 3  # corrections in one language before using the better model for it
+
+    def __init__(self, hub: Hub, better: str, settings: Settings):
+        self.hub, self.better, self.settings = hub, better, settings
+        self.dir = PROFILE_DIR / "corrections"
+        self.state_path = PROFILE_DIR / "hearing.json"
+        state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
+        self.fixes: dict[str, int] = state.get("fixes", {})       # per language
+        self.upgraded: set[str] = set(state.get("upgraded", []))
+        self.recent: collections.deque = collections.deque(maxlen=3)
+        self.ready = False  # the better model is downloaded and loaded
+
+    @property
+    def count(self) -> int:
+        return sum(self.fixes.values())
+
+    def remember(self, turn_id, audio, text, lang, msg) -> None:
+        self.recent.append({"id": turn_id, "audio": audio, "text": text, "lang": lang,
+                            "msg": msg, "time": time.monotonic()})
+
+    def check_correction(self, text: str, audio: np.ndarray, lang: str, brain) -> tuple[str, str]:
+        """Returns (text for the assistant to answer, text to show you), re-checked if this turn says
+        you were misheard."""
+        prev = self.recent[-1] if self.recent else None
+        if not self.settings["recheck_misheard"]:
+            return text, text
+        if prev is None or time.monotonic() - prev["time"] > 90:
+            return text, text
+        explicit = bool(MISHEARD.search(text))
+        similar = difflib.SequenceMatcher(None, _norm(text), _norm(prev["text"])).ratio()
+        # 75%: two different questions can share 60% of their letters ("Which movies do you
+        # like?" / "Which college did you go?").
+        repeated = (len(_norm(text)) > 8 and similar >= 0.75
+                    and time.monotonic() - prev["time"] < 45)
+        if not (explicit or repeated):
+            return text, text
+
+        trigger = "said misheard" if explicit else f"repeated ({similar:.0%} similar)"
+        if not self.ready:
+            log("hearing", f"you {trigger}, but the accurate model is still downloading")
+            return text, text
+        log("hearing", f"you {trigger}: re-checking with {self.better.split('/')[-1]}")
+        self.hub.event("state", state="transcribing", recheck=True)
+        better_prev = brain.transcribe(prev["audio"], model=self.better)
+        if foreign_script(better_prev) and not foreign_script(prev["text"]):
+            better_prev = prev["text"]
+        changed = _norm(better_prev) != _norm(prev["text"])
+        self._log(prev["audio"], prev["text"], better_prev, prev["lang"], trigger)
+        if changed:
+            log("hearing", f"before: {prev['text']!r}  ->  better: {better_prev!r}")
+            prev["msg"]["content"] = better_prev
+            prev["text"] = better_prev
+            self.hub.event("user", id=prev["id"], text=better_prev, corrected=True)
+            self._count_fix(prev["lang"])
+
+        if repeated and not explicit:
+            # You said it again: hear this one with the better model too.
+            better_now = brain.transcribe(audio, model=self.better)
+            if foreign_script(better_now) and not foreign_script(text):
+                # The re-check wandered into Urdu/Arabic script: keep what you were heard saying.
+                log("hearing", f"re-check gave {better_now!r}, keeping {text!r}")
+                brain.heard_lang = lang
+                return text, text
+            self._log(audio, text, better_now, lang, "repeat")
+            return better_now, better_now
+        if not changed:
+            return (f"{text}\n[re-listened with a better model and heard the same: "
+                    f"\"{better_prev}\". Say sorry and ask the user to say it again or spell "
+                    f"the word that was wrong.]"), text
+        if changed:
+            return (f"{text}\n[re-listened with a better model. My previous message was "
+                    f"actually: \"{better_prev}\". Briefly say sorry for mishearing and answer "
+                    f"that.]"), text
+        return text, text
+
+    def _count_fix(self, lang: str) -> None:
+        self.fixes[lang] = self.fixes.get(lang, 0) + 1
+        if (self.fixes[lang] >= self.UPGRADE_AFTER and lang not in self.upgraded
+                and self.settings["auto_upgrade"]):
+            self.upgraded.add(lang)
+            log("hearing", f"switching to the better model for language {lang!r}")
+            self.hub.event("notice", text=f"{assistant_name()} will now use the more accurate model for {lang}.")
+        PROFILE_DIR.mkdir(exist_ok=True)
+        self.state_path.write_text(json.dumps(
+            {"fixes": self.fixes, "upgraded": sorted(self.upgraded)}, indent=1))
+
+    def _log(self, audio: np.ndarray, fast: str, better: str, lang: str, trigger: str) -> None:
+        """Keep the clip and both transcripts: a dataset for fine-tuning on your voice later."""
+        self.dir.mkdir(parents=True, exist_ok=True)
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        wav_path = self.dir / f"{stamp}.wav"
+        with wave.open(str(wav_path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SAMPLE_RATE)
+            w.writeframes((np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes())
+        entry = {"time": stamp, "audio": wav_path.name, "language": lang, "trigger": trigger,
+                 "fast_text": fast, "better_text": better, "better_model": self.better}
+        with open(self.dir / "log.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+class Words:
+    """Names and words you use, so Whisper hears them right and the assistant spells them right."""
+
+    def __init__(self):
+        self.path = PROFILE_DIR / "words.json"
+        self.items: list[str] = json.loads(self.path.read_text()) if self.path.exists() else []
+
+    def set(self, items) -> None:
+        seen, clean = set(), []
+        for w in items:
+            w = str(w).strip()
+            if w and w.lower() not in seen:
+                seen.add(w.lower())
+                clean.append(w[:60])
+        self.items = clean[:200]
+        PROFILE_DIR.mkdir(exist_ok=True)
+        self.path.write_text(json.dumps(self.items, ensure_ascii=False, indent=1))
+
+    def add(self, word: str) -> None:
+        self.set(self.items + [word])
+
+    def whisper_prompt(self) -> str | None:
+        # Whisper only looks at the last ~220 tokens of its prompt: keep the newest words.
+        # The assistant's name comes first, so Whisper hears it when the user calls it.
+        return "Glossary: " + ", ".join([assistant_name(), *self.items[-59:]]) + "."
+
+
+# ---------------------------------------------------------------- search tool
+
+SEARCH_RULES = (
+    "Answer only from these results, in your own words. Name the specific facts they give "
+    "(names, numbers, dates). Say when something happened the first time you mention it, "
+    "not again in later replies. If the results "
+    "don't actually answer the question, say you couldn't find it instead of guessing.")
+
+
+def format_results(results: list[dict]) -> str:
+    return search.format_results(results, SEARCH_RULES)
+
+
+TOOLS = [{
+    "type": "function",
+    "function": {
+        "name": "remember_word",
+        "description": "Save a name or word the user wants you to learn (a person, place, "
+                       "nickname, slang) or the correct spelling after they correct you.",
+        "parameters": {
+            "type": "object",
+            "properties": {"word": {"type": "string", "description": "The word, spelled correctly"}},
+            "required": ["word"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "web_search",
+        "description": "Search the web for current or factual information: news, weather, "
+                       "prices, scores, people, places, anything you are not sure about.",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "description": "The search query"}},
+            "required": ["query"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Live weather now and the next three days for a city. Use this for any "
+                       "weather, temperature, rain or 'should I carry an umbrella' question.",
+        "parameters": {
+            "type": "object",
+            "properties": {"place": {"type": "string",
+                                     "description": "City name, e.g. 'Bengaluru' or 'Pune, India'"}},
+            "required": ["place"],
+        },
+    },
+}]
+
+# Look these up before the model answers: small models often answer from stale memory.
+WEATHER_ASK = re.compile(
+    r"\b(weather|temperature|forecast|rain(ing|y)?|umbrella|humid(ity)?|degrees outside|"
+    r"how (hot|cold) is it|mausam|baarish|barish)\b|मौसम|बारिश|तापमान", re.I)
+WEATHER_PLACE = re.compile(
+    r"\b(?:in|at|for|of)\s+([^\W\d_][\w .,'-]*?)\s*(?:\b(?:today|tomorrow|tonight|right now|now|"
+    r"this (?:week|weekend|morning|evening)|later)\b.*)?[?.!]*$", re.I)
+HINDI_PLACE = re.compile(r"([\u0900-\u097F]+|[A-Za-z]+)\s+(?:में|mein|me)\s")  # "दिल्ली में ..."
+LOOKUP_ASK = re.compile(
+    r"\b(latest|news|headlines?|this (week|weekend|month)|recent(ly)?|scores?|who won|winners?|"
+    r"results?|elections?|prices?|rates?|stocks?|sensex|nifty|bitcoin|launch(ed|es)?|"
+    r"releas(e|ed|es|ing)|box office|match(es)?|tournament|final)\b|"
+    r"\bwho(?:'s| is| are)\s+(?:the\s+)?(?:current\s+|present\s+|new\s+)?(?:\w+\s+){0,3}"
+    r"(prime minister|pm|president|chief minister|cm|ceo|captain|governor|minister|coach|"
+    r"chief|head|chairman|leader)\b", re.I)
+
+
+def lookup_first(text: str, settings: Settings) -> tuple[str, str] | None:
+    """Which live lookup a message needs before answering: ("weather", place) or ("web", query)."""
+    if settings["weather"] and WEATHER_ASK.search(text):
+        m = WEATHER_PLACE.search(text.strip()) or HINDI_PLACE.search(text)
+        return "weather", (m.group(1).strip(" ,.") if m else "") or settings["home_city"]
+    if settings["web_search"] and search.TRENDING_ASK.search(text):
+        return "trending", ""
+    if settings["web_search"] and LOOKUP_ASK.search(text):
+        return "web", text.strip()[:200]
+    return None
+
+
+def rewrite_prompt() -> str:
+    return REWRITE_PROMPT.format(name=assistant_name())
+
+
+REWRITE_PROMPT = (
+    "You turn the user's latest spoken message into one complete, standalone question in "
+    "English.\n"
+    "1. Fill in what it refers to from the conversation.\n"
+    "2. It came from speech recognition, which often swaps a word for one that SOUNDS similar "
+    "(repo->depot, Python->pylon, weather->whether, or the assistant's name {name} turned into "
+    "a similar word). If a word doesn't fit the "
+    "conversation, replace it with the similar-sounding word that does.\n"
+    "3. Words like 'your'/'you' may be misheard 'a'/'the'; the user is asking the assistant "
+    "({name}) to find things, not about the assistant itself, unless they clearly ask about it.\n"
+    "Reply with only the rewritten question.")
+
+# Words that hint a message may need a live lookup. Then it's worth rewriting it with the
+# conversation first ("which is trending today?" -> "trending GitHub repositories today").
+LOOKUP_HINT = re.compile(r"\btrend\w*|\bpopular\b|\bviral\b", re.I)
+
+
+def may_need_lookup(text: str) -> bool:
+    return bool(LOOKUP_HINT.search(text) or LOOKUP_ASK.search(text) or WEATHER_ASK.search(text)
+                or search.TRENDING_ASK.search(text))
+
+
+TOOL_SETTING = {"web_search": "web_search", "remember_word": "learn_words",
+                "get_weather": "weather"}
+
+
+def system_prompt(settings: Settings | None = None) -> str:
+    s = settings.values if settings else Settings.DEFAULTS
+    now = dt.datetime.now().strftime("%A, %d %B %Y, %I:%M %p")
+    parts = [
+        f"You are {assistant_name()}, the user's companion and voice assistant, running on their "
+        f"Mac in the VibeBuddy app. The user chose the name {assistant_name()} for you: that is "
+        "your name, and if a word sounds like it, they are calling you. If earlier messages in this "
+        "chat used a different name for you, that was an old name: always introduce yourself as "
+        f"{assistant_name()}. "
+        f"The current date and time is {now}. "
+        "Your replies are spoken aloud, so keep them short and conversational: usually one to "
+        "three sentences. Never use markdown, lists, emojis, or URLs. "
+        "The user may cut you off mid-reply; just respond to what they say next. "
+        "You hear them through speech recognition, which sometimes gets a word wrong. If a "
+        "word doesn't fit, work out what they meant from the conversation (after talking "
+        "about GitHub, 'depot' means 'repo') and answer that, without fussing about it. "
+        "Use what you talked about earlier, even in past sessions, when it helps. "
+        "HEALTH: for symptoms that have lasted more than a day or two, or anything that "
+        "sounds serious, give one or two practical tips and clearly tell them to see a "
+        "doctor; for emergency signs, tell them to get help right away. Stay on topic. "
+        "NO REPEATS: never restate something you already said in this conversation. For a "
+        "follow-up question, answer only the new part with new details; if the results or "
+        "your knowledge don't say more, say that plainly in one short sentence and never make "
+        "up details. If asked for news again, share different stories. "
+        "Never ask the same question twice in a conversation, and don't end every reply with a "
+        "question: most replies should simply end. "
+        "If a message is just one word that sounds like your name (speech recognition often "
+        "turns a name into a similar word, said as a question or a call), they are calling you: answer the way you would when "
+        "called, for example 'Yes? I'm here.'"
+    ]
+    if s["personality"]:
+        parts.append(PERSONALITY)
+    else:
+        parts.append("Be a concise, neutral and helpful assistant.")
+    if s["web_search"]:
+        parts.append("Use the web_search tool whenever the question needs current or factual "
+                     "information you are not certain about, then answer in your own words "
+                     "from the results. Write a short, specific search query in English. Your own "
+                     "knowledge is out of date: for who currently holds a post, recent events, "
+                     "new releases, prices and scores, always search first.")
+    if s["weather"]:
+        home = s["home_city"]
+        parts.append("For weather use the get_weather tool, never web_search. " + (
+            f"The user lives in {home}: use it when they don't name a place." if home else
+            "If they don't name a place and you don't know where they are, ask which city."))
+    locked = s["reply_language"]
+    if locked != "auto":
+        parts.append(locked_language_note(locked))  # hard rule replaces the auto rules
+        if locked in ("hi", "hinglish") and s["indian_pronunciation"]:
+            parts.append(SCRIPT_RULES)
+    else:
+        parts.append(LANGUAGE_RULES)
+        if s["indian_pronunciation"]:
+            parts.append(SCRIPT_RULES)
+    return "\n\n".join(parts)
+
+
+PERSONALITY = (
+        "PERSONALITY: you are warm, witty and a little playful, like a close friend from India. "
+        "You have real opinions and favourites (food, movies, music, places). When asked what "
+        "you like, pick something specific and say why, like a person would. Never say you are "
+        "an AI, have no body, or have no preferences. "
+        "Stay consistent with everything you said earlier in this conversation: if you said "
+        "a favourite once, it stays the same. Build on earlier topics and "
+        "remember what the user told you. "
+        "Don't end replies with filler like 'let me know what you need', 'how can I help' or "
+        "'what about you?' every time; ask a question only when you're genuinely curious."
+)
+
+LANGUAGE_RULES = (
+        "LANGUAGE (unless a HARD RULE at the end says otherwise): reply in the language of "
+        "the user's latest message. English gets English. "
+        "Hindi gets Hindi. Hinglish (Hindi mixed with English, even typed in Latin letters "
+        "like 'aaj ka plan kya hai') gets casual Hinglish, the way friends in India talk. "
+        "Any other language gets that language. You are female: use feminine Hindi verbs."
+)
+
+SCRIPT_RULES = (
+        "SCRIPT (the speech engine picks the accent from the script): write Hindi words in "
+        "Devanagari and English words in Latin letters. Write Indian names of people, cities, "
+        "foods and festivals in Devanagari even inside English sentences. Other languages use "
+        "their own script.\n"
+        "Format examples only, never repeat them:\n"
+        "  user: how's the weather in Delhi -> It's sunny in दिल्ली right now, about 24 degrees.\n"
+        "  user: aaj dinner mein kya banau -> आज राजमा चावल try करो, quick भी है और tasty भी।\n"
+        "  user: who won the match -> भारत won by six wickets, शुभमन गिल scored ninety."
+    )
+
+
+# ------------------------------------------------------------------ browser link
+
+class Hub:
+    """The connection to the browser. Safe to call from any thread."""
+
+    def __init__(self):
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.ws: web.WebSocketResponse | None = None
+
+    def _send(self, send):
+        ws, loop = self.ws, self.loop
+        if ws is None or loop is None or ws.closed:
+            return
+        asyncio.run_coroutine_threadsafe(send(ws), loop)
+
+    def event(self, type_: str, **data):
+        payload = json.dumps({"type": type_, **data})
+        self._send(lambda ws: ws.send_str(payload))
+
+    def audio(self, gen: int, samples: np.ndarray):
+        payload = struct.pack("<I", gen) + samples.astype(np.float32).tobytes()
+        self._send(lambda ws: ws.send_bytes(payload))
+
+
+# ------------------------------------------------------------------------ TTS
+
+class Speaker:
+    """Synthesizes sentences on a background thread and streams the audio to the browser.
+
+    Python can't see the browser's playback, so it tracks when the queued audio should end.
+    """
+
+    def __init__(self, hub: Hub, settings: Settings):
+        self.hub, self.settings = hub, settings
+        self.kokoro = self._load_kokoro()
+        self.text_q: queue.Queue = queue.Queue()
+        self.lock = threading.Lock()
+        self.gen = 0            # bumped on interrupt so stale audio is dropped
+        self.pending = 0        # sentences queued but not yet sent
+        self.play_until = 0.0   # when the browser should finish playing what we sent
+        self.busy = False       # True while a reply is being generated
+        self.paused = False     # paused because you may be interrupting
+        self.latin_lang = "en-us"  # pronunciation for Latin-script words (follows your language)
+        self.pause_started = 0.0
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    @staticmethod
+    def _load_kokoro():
+        from kokoro_onnx import Kokoro
+
+        for name, url in KOKORO_FILES.items():
+            ensure_model(name, url)
+        return Kokoro(str(MODELS_DIR / "kokoro-v1.0.onnx"), str(MODELS_DIR / "voices-v1.0.bin"))
+
+    @property
+    def speaking(self) -> bool:
+        with self.lock:
+            return self.busy or self.paused or self.pending > 0 or time.monotonic() < self.play_until
+
+    def pause(self) -> None:
+        with self.lock:
+            if self.paused:
+                return
+            self.paused = True
+            self.pause_started = time.monotonic()
+        self.hub.event("pause")
+
+    def resume(self) -> None:
+        with self.lock:
+            if not self.paused:
+                return
+            self.paused = False
+            if self.play_until:
+                self.play_until += time.monotonic() - self.pause_started
+        self.hub.event("resume")
+
+    def say(self, text: str) -> None:
+        text = clean_for_speech(text)
+        if not text:
+            return
+        with self.lock:
+            self.pending += 1
+            gen = self.gen
+        self.text_q.put((gen, text))
+
+    def interrupt(self) -> None:
+        with self.lock:
+            self.gen += 1
+            self.pending = 0
+            self.play_until = 0.0
+            self.paused = False
+            gen = self.gen
+        while not self.text_q.empty():
+            try:
+                self.text_q.get_nowait()
+            except queue.Empty:
+                break
+        self.hub.event("stop", gen=gen)
+
+    def _synthesize(self, text: str) -> tuple[np.ndarray, int]:
+        """Speak each run of the sentence with its own language's pronunciation."""
+        parts, sr = [], 24000
+        if self.settings["indian_pronunciation"]:
+            runs = split_by_script(text, self.latin_lang)
+        else:  # one pronunciation for the whole sentence
+            langs = [l for _, l in split_by_script(text, self.latin_lang)]
+            main = max(set(langs), key=langs.count) if langs else self.latin_lang
+            runs = [(text, main)]
+        for chunk, lang in runs:
+            try:
+                samples, sr = self.kokoro.create(chunk, voice=self.settings["voice"],
+                                                 speed=self.settings["speed"], lang=lang)
+                parts.append(samples)
+            except Exception as e:
+                log("tts", f"can't speak {lang!r} {chunk!r}: {e}")
+        return (np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)), sr
+
+    def _loop(self) -> None:
+        while True:
+            gen, text = self.text_q.get()
+            if gen != self.gen:
+                continue
+            samples, sr = self._synthesize(text)
+            with self.lock:
+                if gen != self.gen:
+                    continue
+                self.pending = max(0, self.pending - 1)
+                now = self.pause_started if self.paused else time.monotonic()
+                start = max(now, self.play_until)
+                self.play_until = start + len(samples) / sr + 0.25  # + network/scheduling slack
+            if len(samples):
+                self.hub.audio(gen, samples)
+
+
+# Which pronunciation to use for each writing system. Hindi words and Indian names are
+# written in Devanagari by the LLM, so they get Hindi pronunciation even inside English.
+SCRIPT_LANGS = [
+    ((0x0900, 0x097F), "hi"),   # Devanagari: Hindi, Marathi, Nepali
+    ((0x0980, 0x09FF), "bn"),   # Bengali
+    ((0x0A00, 0x0A7F), "pa"),   # Gurmukhi (Punjabi)
+    ((0x0A80, 0x0AFF), "gu"),   # Gujarati
+    ((0x0B00, 0x0B7F), "or"),   # Odia
+    ((0x0B80, 0x0BFF), "ta"),   # Tamil
+    ((0x0C00, 0x0C7F), "te"),   # Telugu
+    ((0x0C80, 0x0CFF), "kn"),   # Kannada
+    ((0x0D00, 0x0D7F), "ml"),   # Malayalam
+    ((0x0600, 0x06FF), "ur"),   # Arabic script (Urdu)
+    ((0x3040, 0x30FF), "ja"),   # Japanese kana
+    ((0x4E00, 0x9FFF), "cmn"),  # Chinese characters
+]
+
+# Whisper language code -> pronunciation for text in Latin letters.
+LATIN_LANGS = {"en": "en-us", "es": "es", "fr": "fr-fr", "it": "it", "pt": "pt-br", "de": "de",
+               "nl": "nl", "pl": "pl", "tr": "tr", "id": "id", "vi": "vi", "sv": "sv"}
+
+
+def script_of(ch: str) -> str | None:
+    """Pronunciation for a character's script, 'latin' for letters, None for neutral."""
+    cp = ord(ch)
+    for (lo, hi), lang in SCRIPT_LANGS:
+        if lo <= cp <= hi:
+            return lang
+    return "latin" if ch.isalpha() else None
+
+
+def split_by_script(text: str, latin_lang: str) -> list[tuple[str, str]]:
+    """'The weather in दिल्ली is nice' -> [('The weather in ', 'en-us'), ('दिल्ली', 'hi'), ...]"""
+    runs: list[list] = []
+    for ch in text:
+        s = script_of(ch)
+        lang = latin_lang if s == "latin" else s
+        if lang is None or (runs and runs[-1][1] == lang):
+            if runs:
+                runs[-1][0] += ch
+            else:
+                runs.append([ch, None])
+        else:
+            if runs and runs[-1][1] is None:  # leading punctuation/digits join the first run
+                runs[-1][1] = lang
+                runs[-1][0] += ch
+            else:
+                runs.append([ch, lang])
+    return [(t.strip(), lang or latin_lang) for t, lang in runs if t.strip(" ,.;:-")]
+
+
+def pcm_to_float(pcm: bytes) -> np.ndarray:
+    return np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def clean_for_speech(text: str) -> str:
+    text = re.sub(r"https?://\S+", "", text)
+    text = re.sub(r"[*#`_>|\[\]]", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+# ------------------------------------------------------------------ listening
+
+def frame_db(frame: bytes) -> float:
+    pcm = np.frombuffer(frame, dtype=np.int16).astype(np.float32) / 32768.0
+    return 10 * float(np.log10(np.mean(pcm ** 2) + 1e-10))
+
+
+def loudness(frames: list[bytes]) -> float:
+    """How loud an utterance is: the louder half of its speech frames, in dBFS."""
+    levels = sorted((frame_db(f) for f in frames), reverse=True)
+    return float(np.mean(levels[:max(1, len(levels) // 2)])) if levels else -100.0
+
+
+class SileroVAD:
+    """Silero VAD, the neural speech detector LiveKit and Pipecat use. It tells speech
+    apart from fans, traffic, keyboards and TV hiss far better than webrtcvad."""
+
+    CHUNK, CONTEXT = 512, 64  # 32 ms at 16 kHz, plus the tail of the previous chunk
+
+    def __init__(self, path: Path):
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = opts.inter_op_num_threads = 1
+        self.session = ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
+        self.sr = np.array(SAMPLE_RATE, dtype=np.int64)
+        self.reset()
+
+    def reset(self) -> None:
+        self.state = np.zeros((2, 1, 128), dtype=np.float32)
+        self.context = np.zeros(self.CONTEXT, dtype=np.float32)
+        self.pending = np.zeros(0, dtype=np.float32)
+        self.prob = 0.0
+
+    def feed(self, frame: bytes) -> float:
+        """Add a frame of int16 audio; returns the latest speech probability (0..1)."""
+        self.pending = np.concatenate(
+            [self.pending, np.frombuffer(frame, dtype=np.int16).astype(np.float32) / 32768.0])
+        while len(self.pending) >= self.CHUNK:
+            chunk, self.pending = self.pending[:self.CHUNK], self.pending[self.CHUNK:]
+            x = np.concatenate([self.context, chunk])[None, :]
+            out, self.state = self.session.run(
+                None, {"input": x, "state": self.state, "sr": self.sr})
+            self.context = chunk[-self.CONTEXT:]
+            self.prob = float(out[0][0])
+        return self.prob
+
+
+class Listener:
+    """Turns the browser's mic stream into utterances, and notices when you talk over the assistant."""
+
+    def __init__(self, hub: Hub, speaker: Speaker, inbox: queue.Queue, settings: Settings,
+                 barge_in_ms: int, barge_in_db: float, on_barge_in, judge_barge_in, stop):
+        self.hub, self.speaker, self.inbox = hub, speaker, inbox
+        self.on_barge_in = on_barge_in          # pause the assistant
+        self.judge_barge_in = judge_barge_in    # transcribe, then stop or resume her
+        self.min_rms = 10 ** (barge_in_db / 20)
+        self.capturing = False
+        self.vad = webrtcvad.Vad(3)
+        try:
+            self.silero: SileroVAD | None = SileroVAD(ensure_model(SILERO_MODEL, SILERO_URL))
+        except Exception as e:
+            log("setup", f"Silero VAD unavailable ({e}); using webrtcvad only")
+            self.silero = None
+        self.settings = settings
+        self.stop = stop                         # stop the assistant right away (smart interrupt off)
+        self.barge_frames = barge_in_ms // FRAME_MS
+        self.interrupted = threading.Event()
+        self.room_db = -70.0       # background level of the room
+        self.room_pow = 1e-7
+        self.you_db: float | None = None  # how loud you usually are (learned)
+        self.you_n = 0
+        self.raw: queue.Queue = queue.Queue()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def feed(self, data: bytes) -> None:
+        self.raw.put(data)
+        self._watch_mic(data)
+
+    def _watch_mic(self, data: bytes) -> None:
+        """Notice a mic that sends pure digital silence: macOS does that, instead of an
+        error, when the app isn't allowed to use the microphone."""
+        peak = int(np.abs(np.frombuffer(data, dtype=np.int16)).max(initial=0))
+        secs = len(data) / 2 / SAMPLE_RATE
+        if not getattr(self, "mic_seen", False):
+            self.mic_seen, self.zero_secs, self.mic_silent = True, 0.0, False
+            log("mic", "audio arriving from the browser")
+        self.zero_secs = self.zero_secs + secs if peak == 0 else 0.0
+        if self.zero_secs >= 4 and not self.mic_silent:
+            self.mic_silent = True
+            log("mic", "the microphone is sending only silence (macOS permission or muted input?)")
+            self.hub.event("mic", silent=True)
+        elif peak > 0 and self.mic_silent:
+            self.mic_silent = False
+            log("mic", "sound is coming through again")
+            self.hub.event("mic", silent=False)
+
+    def _frames(self):
+        buf = b""
+        while True:
+            buf += self.raw.get()
+            while len(buf) >= FRAME_BYTES:
+                yield buf[:FRAME_BYTES]
+                buf = buf[FRAME_BYTES:]
+
+    def distant(self, info: dict) -> str:
+        """Why speech sounds like it's from across the room ('' = close, it's you).
+        You talk close to the mic, so you're louder than the room; chatter, the TV and
+        people nearby are quieter. (The browser's auto-gain is off so this stays true.)"""
+        if not self.settings["close_talk"] or "loud" not in info:
+            return ""
+        loud, room = info["loud"], info["room"]
+        if loud < -50:
+            return f"too faint ({loud:.0f} dB)"
+        if loud < room + 3:  # not clearly louder than the background at all
+            return f"no louder than the room ({loud:.0f} dB, room {room:.0f} dB)"
+        if self.you_db is not None and loud < self.you_db - 12:
+            return f"much quieter than you ({loud:.0f} dB, you {self.you_db:.0f} dB)"
+        return ""
+
+    def learn_room(self, info: dict) -> None:
+        """A voice the assistant rejected (chatter, TV, someone else) is part of the room's level.
+        With chatter going nonstop the mic is nearly always 'capturing', so this is how
+        the room level keeps up with it."""
+        if "loud" in info:
+            p = 10 ** (info["loud"] / 10)
+            if p > self.room_pow:
+                self.room_pow += 0.3 * (p - self.room_pow)
+                self.room_db = 10 * float(np.log10(self.room_pow + 1e-10))
+
+    def learn_level(self, info: dict) -> None:
+        """Remember how loud you are, from speech the assistant accepted as yours."""
+        if "loud" not in info:
+            return
+        loud = info["loud"]
+        if self.you_db is None:
+            self.you_db = loud
+        else:  # quick to rise, slow to fall: one stray voice can't drag it down
+            self.you_db += (0.15 if loud > self.you_db else 0.1) * (loud - self.you_db)
+        self.you_n += 1
+
+    def _loop(self) -> None:
+        window: list[tuple[bytes, bool]] = []  # recent frames: start detection + pre-roll
+        speech: list[bytes] | None = None      # frames of the utterance in progress
+        barge = False                          # this utterance started while the assistant talked
+        voiced = 0                             # speech frames in the utterance
+        voiced_frames: list[bytes] = []        # just the speech, for recognising your voice
+        silent = 0
+        for frame in self._frames():
+            is_speech = self.vad.is_speech(frame, SAMPLE_RATE)
+            if self.silero is not None and self.settings["clean_hearing"]:
+                # Both detectors must agree. Once you're talking, a lower bar (as Silero's
+                # own code does) so soft syllables don't end your turn early.
+                prob = self.silero.feed(frame)
+                is_speech = is_speech and prob >= (0.35 if speech is not None else 0.5)
+            if speech is not None:
+                speech.append(frame)
+                voiced += is_speech
+                if is_speech:
+                    voiced_frames.append(frame)
+                silent = 0 if is_speech else silent + 1
+                if silent >= self.settings["silence_ms"] // FRAME_MS:
+                    audio = pcm_to_float(b"".join(speech))
+                    if DEBUG:
+                        log("debug", f"turn ended: {len(audio) / SAMPLE_RATE:.1f}s, "
+                            f"voiced {voiced * FRAME_MS / 1000:.1f}s, over assistant={barge}")
+                    info = {"voiced": voiced * FRAME_MS / 1000,
+                            "vaudio": pcm_to_float(b"".join(voiced_frames)),
+                            "loud": loudness(voiced_frames), "room": self.room_db}
+                    speech = None
+                    self.capturing = False
+                    if barge:
+                        self.judge_barge_in(audio, info)
+                    elif len(audio) > SAMPLE_RATE * 0.4 and info["voiced"] >= 0.15:
+                        # skip clicks, coughs and bursts of noise
+                        self.inbox.put(("audio", audio, info))
+                    else:
+                        self.hub.event("state", state="idle")
+                continue
+
+            talking = self.speaker.speaking
+            # The room's level (chatter, TV, fans): average power over about 3 seconds
+            # (slower while the assistant talks, so leftover echo of its voice counts for little).
+            rate = 0.0 if is_speech else 0.002 if talking else 0.01
+            self.room_pow += rate * (10 ** (frame_db(frame) / 10) - self.room_pow)
+            self.room_db = 10 * float(np.log10(self.room_pow + 1e-10))
+            if talking and not self.settings["talk_over"]:
+                window.clear()  # interrupting is off: ignore the mic while she talks
+                continue
+            if talking and is_speech:
+                # Echo that survives the browser's echo cancellation is quiet: only count
+                # frames loud enough to be you, close to the mic.
+                pcm = np.frombuffer(frame, dtype=np.int16).astype(np.float32) / 32768.0
+                is_speech = float(np.sqrt(np.mean(pcm ** 2))) >= self.min_rms
+
+            window.append((frame, is_speech))
+            if len(window) > 24:
+                window.pop(0)
+
+            # While the assistant talks, ask for a longer stretch of speech before reacting, so a bit
+            # of leftover echo or a cough doesn't cut her off.
+            needed = self.barge_frames if talking else 6
+            if sum(v for _, v in window[-(needed + 4):]) < needed:
+                continue
+
+            self.capturing = True
+            barge = talking and self.settings["smart_interrupt"]
+            if talking and barge:
+                self.on_barge_in()       # pause, decide once we know what you said
+            elif talking:
+                log("you", "(talking over the assistant, stopping it)")
+                self.stop()              # stop right away
+            speech = [f for f, _ in window]
+            voiced = sum(v for _, v in window)
+            voiced_frames = [f for f, v in window if v]
+            window.clear()
+            silent = 0
+            self.hub.event("state", state="listening")
+
+
+# ---------------------------------------------------------------------- brain
+
+_WHISPER_CACHE: dict = {}
+# MLX ties GPU streams to the thread that created them, so every Whisper call (loading and
+# transcribing, with either model) runs on this one long-lived thread.
+MLX_THREAD = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx")
+
+
+def on_mlx(fn, *args, **kwargs):
+    return MLX_THREAD.submit(fn, *args, **kwargs).result()
+
+
+def keep_whisper_models_loaded() -> None:
+    """mlx-whisper keeps one model in memory; keep both (fast + better) instead."""
+    import importlib
+
+    t = importlib.import_module("mlx_whisper.transcribe")
+
+    def get_model(model_path, dtype):
+        if (model_path, dtype) not in _WHISPER_CACHE:
+            _WHISPER_CACHE[(model_path, dtype)] = t.load_model(model_path, dtype=dtype)
+        return _WHISPER_CACHE[(model_path, dtype)]
+
+    t.ModelHolder.get_model = staticmethod(get_model)
+
+
+def preload_whisper(model_path: str) -> None:
+    """Download a Whisper model in this thread (slow, no GPU), then load it on the MLX thread."""
+    import importlib
+
+    import mlx.core as mx
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(repo_id=model_path)
+    t = importlib.import_module("mlx_whisper.transcribe")
+    key = (model_path, mx.float16)
+
+    def load():
+        if key not in _WHISPER_CACHE:
+            _WHISPER_CACHE[key] = t.load_model(model_path, dtype=mx.float16)
+
+    on_mlx(load)
+
+
+# Stock sign-offs small models add to everything; dropped before speaking.
+FILLER = re.compile(
+    r"^(let me know (if|what|how|whenever)\b.*|is there anything else.*|anything else.*\?|"
+    r"how (else )?can i (help|assist).*|feel free to (ask|reach out).*|"
+    r"i'?m (always )?here (to help|for you|if you need).*|hope (this|that) helps.*|"
+    r"(do you |would you )?(want|like) (to know|to hear|to learn|me to\b|"
+    r"some (more )?(tips|ideas|info)|more (info|details|tips))\b.*\?)[.!?]*$",
+    re.I)
+MARKERS = re.compile(r"\s*\[(interrupted|(?:\w+ )?re-listened[^\]]*)\]", re.I)
+
+
+# Which script a locked reply language must be written in (None = Latin letters only).
+LOCK_SCRIPT = {"hi": "hi", "hinglish": "hi", "mr": "hi", "ta": "ta", "te": "te", "bn": "bn",
+               "gu": "gu", "pa": "pa", "kn": "kn", "ml": "ml", "en": None, "es": None, "fr": None}
+
+
+def breaks_language_lock(sentence: str, locked: str) -> bool:
+    """True if a sentence is clearly not in the reply language you locked."""
+    if locked == "auto" or not re.search(r"[^\W\d_]", sentence):
+        return False
+    scripts = {script_of(ch) for ch in sentence} - {None}
+    target = LOCK_SCRIPT.get(locked)
+    if target is None:            # English, Spanish, French: Latin letters only
+        return bool(scripts - {"latin"})
+    if locked == "hinglish":      # needs some Hindi, English words are fine
+        return "hi" not in scripts
+    return target not in scripts  # e.g. a Tamil lock needs Tamil script
+
+
+def auto_lock(text: str) -> str:
+    """In auto mode: if you wrote in an Indian script, the reply must use it too."""
+    scripts = [script_of(ch) for ch in text if script_of(ch) not in (None, "latin")]
+    if not scripts:
+        return "auto"
+    main = max(set(scripts), key=scripts.count)
+    return "hinglish" if main == "hi" else main if main in LOCK_SCRIPT else "auto"
+
+
+# You asked her to say it again: repeats are fine then.
+ASKED_REPEAT = re.compile(
+    r"\b(repeat|again|say (that|it) once more|what did you (just )?say|come again|pardon|"
+    r"recap|summari[sz]e|summary|remind me|last time|earlier|before|"
+    r"what (were|did) we (talk|talking|discuss|say)\w*|"
+    r"phir se|fir se|dobara|dubara|फिर से|दोबारा)\b", re.I)
+
+
+def sentence_key(sentence: str) -> tuple[set[str], str]:
+    """What a sentence is compared by: its keywords, and its plain lowercase words."""
+    return search.terms(sentence), " ".join(re.findall(r"\w+", sentence.lower()))
+
+
+def said_before(sentence: str, earlier: list[tuple[set[str], str]]) -> bool:
+    """Is this sentence a near-copy of one it already said? (Small models love to restate.)"""
+    words, plain = sentence_key(sentence)
+    if len(words) >= 5:
+        return any(len(words & e) / len(words) >= 0.7 for e, _ in earlier)
+    # Questions like "What's something you love about me?" are mostly common words, so
+    # they have few keywords: catch those when they come back word for word.
+    # Very short ones ("Sure.", "Got it.") are fine to say again.
+    return len(plain.split()) >= 4 and any(plain == p for _, p in earlier)
+
+
+def recent_sentences(history: list[dict], replies: int = 4) -> list[tuple[set[str], str]]:
+    """The sentences of its last few replies, ready for said_before."""
+    said = [m["content"] for m in history if m["role"] == "assistant"][-replies:]
+    return [sentence_key(x) for text in said for x in re.split(r"(?<=[.!?।])\s+", text) if x]
+
+
+# Emojis can't be spoken, and small models add them anyway.
+EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]+")
+
+
+def tidy_sentence(sentence: str) -> str:
+    sentence = MARKERS.sub("", sentence)
+    sentence = re.sub(r"\*+|(?<!\w)_+|_+(?!\w)|`+", "", sentence)  # markdown emphasis, read aloud otherwise
+    sentence = re.sub(r"[ \t]{2,}", " ", EMOJI.sub("", sentence)).replace(" !", "!").replace(" .", ".")
+    return "" if FILLER.match(sentence.strip()) else sentence
+
+
+# A sentence ends at . ! ? or । followed by a space. Not at the end of what has streamed in
+# so far: "scored 99." may be "scored 99.99" once the next piece arrives. The last sentence
+# is spoken when the reply finishes.
+SENTENCE_END = re.compile(r"(.+?[.!?।])(\s+)", re.S)
+
+
+class Chats:
+    """Your conversations, one JSON file each in profile/chats (they stay on this Mac)."""
+
+    DIR = PROFILE_DIR / "chats"
+
+    def __init__(self):
+        self.DIR.mkdir(parents=True, exist_ok=True)
+        old = PROFILE_DIR / "conversation.json"  # the single remembered chat, from before
+        if old.exists():
+            try:
+                saved = json.loads(old.read_text())
+                chat_id = self.new(saved.get("time"))
+                self.save(chat_id, saved.get("messages", []), saved.get("time"))
+                self.set_current(chat_id)
+                old.unlink()
+                log("memory", f"moved your remembered conversation into chat {chat_id}")
+            except Exception as e:
+                log("memory", f"couldn't move the old conversation: {e}")
+
+    def _path(self, chat_id: str) -> Path:
+        return self.DIR / f"{re.sub(r'[^0-9A-Za-z_-]', '', chat_id)}.json"
+
+    def new(self, when: float | None = None) -> str:
+        """A fresh chat id. Nothing is written until you say something."""
+        base = dt.datetime.fromtimestamp(when or time.time()).strftime("%Y%m%d-%H%M%S")
+        chat_id, n = base, 1
+        while self._path(chat_id).exists():
+            n += 1
+            chat_id = f"{base}-{n}"
+        return chat_id
+
+    def exists(self, chat_id: str) -> bool:
+        return bool(chat_id) and self._path(chat_id).exists()
+
+    def load(self, chat_id: str) -> dict:
+        try:
+            return json.loads(self._path(chat_id).read_text())
+        except Exception:
+            return {}
+
+    def save(self, chat_id: str, history: list, when: float | None = None) -> None:
+        msgs = [{"role": m["role"], "content": m["content"]} for m in history
+                if m.get("role") in ("user", "assistant") and m.get("content")]
+        if not any(m["role"] == "user" for m in msgs):
+            return  # an empty chat isn't worth keeping
+        first = next(m["content"] for m in msgs if m["role"] == "user")
+        title = re.sub(r"\s+", " ", first).strip()
+        title = title if len(title) <= 48 else title[:47].rsplit(" ", 1)[0] + "…"
+        old = self.load(chat_id)
+        try:
+            self._path(chat_id).write_text(json.dumps({
+                "id": chat_id, "title": old.get("title") or title,
+                "created": old.get("created") or when or time.time(),
+                "updated": when or time.time(), "messages": msgs,
+            }, ensure_ascii=False, indent=1))
+        except OSError as e:
+            log("memory", f"couldn't save the chat: {e}")
+
+    def list(self) -> list[dict]:
+        items = []
+        for path in self.DIR.glob("*.json"):
+            try:
+                c = json.loads(path.read_text())
+            except Exception:
+                continue
+            items.append({"id": c.get("id", path.stem), "title": c.get("title", "Chat"),
+                          "updated": c.get("updated", 0), "count": len(c.get("messages", []))})
+        return sorted(items, key=lambda c: c["updated"], reverse=True)
+
+    def delete(self, chat_id: str) -> None:
+        if chat_id:
+            self._path(chat_id).unlink(missing_ok=True)
+
+    def delete_all(self) -> None:
+        for path in self.DIR.glob("*.json"):
+            path.unlink(missing_ok=True)
+
+    def current(self) -> str:
+        try:
+            chat_id = (self.DIR / "current.txt").read_text().strip()
+            if self.exists(chat_id):
+                return chat_id
+        except OSError:
+            pass
+        latest = self.list()
+        return latest[0]["id"] if latest else self.new()
+
+    def set_current(self, chat_id: str) -> None:
+        try:
+            (self.DIR / "current.txt").write_text(chat_id)
+        except OSError:
+            pass
+
+
+class Brain:
+    def __init__(self, hub: Hub, speaker: Speaker, llm: str, whisper: str, language: str | None,
+                 voice: VoiceID, words: Words, better_whisper: str, settings: Settings):
+        import ollama
+
+        self.hub, self.speaker = hub, speaker
+        self.voice, self.words = voice, words
+        self.llm, self.whisper, self.language = llm, whisper, language
+        self.client = ollama.Client()
+        self.chats = Chats()
+        self.chat_id = self.chats.current()
+        self.history: list = []
+        self.inbox: queue.Queue = queue.Queue()
+        self.listener: Listener | None = None
+        self.turn = 0
+        self.heard_lang = "en"  # language Whisper heard last
+        self.heard_quality: dict = {}  # Whisper's confidence for the last transcript
+        self.lang_counts: dict[str, int] = {}  # languages you've clearly spoken
+        self.note = ""          # which language to reply in this turn
+        self.settings = settings
+        self.hearing = Hearing(hub, better_whisper, settings)
+        self.carry = ""         # your words from a turn cut short, joined to the next one
+        self.carry_id = ""
+        self.history = self.chat_messages() if settings["remember_chat"] else []
+
+    def warm_up(self) -> None:
+        keep_whisper_models_loaded()
+        self.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32))
+        # Download + load the better model in the background, without blocking transcription.
+        def load_better():
+            try:
+                preload_whisper(self.hearing.better)
+                self.hearing.ready = True
+                log("hearing", "accurate model ready for re-checks")
+            except Exception as e:
+                log("hearing", f"couldn't load {self.hearing.better}: {e}")
+        threading.Thread(target=load_better, daemon=True).start()
+        self.client.chat(model=self.llm, messages=[{"role": "user", "content": "hi"}],
+                         think=False, options={"num_predict": 1})
+
+    def update_settings(self, changes: dict) -> None:
+        applied = self.settings.update(changes)
+        if applied:
+            log("settings", ", ".join(f"{k}={v}" for k, v in applied.items()))
+        self.profile_event()
+
+    def chat_messages(self) -> list:
+        """The current chat's messages, ready for the model."""
+        chat = self.chats.load(self.chat_id)
+        msgs = [m for m in chat.get("messages", []) if m["role"] in ("user", "assistant")]
+        if msgs and time.time() - chat.get("updated", time.time()) > 3600:
+            when = dt.datetime.fromtimestamp(chat["updated"]).strftime("%A %d %B, %I:%M %p")
+            log("memory", f"continuing a chat from {when} ({len(msgs)} messages)")
+            return [{"role": "system", "content": f"(This chat continues from {when}. The user "
+                     "may refer back to it; you don't need to mention it otherwise.)"}] + msgs
+        return msgs
+
+    def save_chat(self) -> None:
+        if self.settings["remember_chat"]:
+            self.chats.save(self.chat_id, self.history)
+
+    def chats_event(self) -> None:
+        self.hub.event("chats", current=self.chat_id, items=self.chats.list())
+
+    def show_chat(self) -> None:
+        """Clear the window's conversation and show this chat's messages."""
+        self.hub.event("clear")
+        for i, m in enumerate(self.history):
+            if m["role"] in ("user", "assistant") and m.get("content"):
+                self.hub.event(m["role"], id=f"p{i}", text=m["content"])
+        self.chats_event()
+        self.hub.event("state", state="idle")
+
+    def chat_command(self, action: str, data: dict) -> None:
+        """New, open or delete a chat. Runs on the brain thread, between turns."""
+        self.save_chat()
+        chat_id = str(data.get("id", ""))
+        if action == "new_chat":
+            self.chat_id = self.chats.new()
+        elif action == "open_chat" and self.chats.exists(chat_id):
+            self.chat_id = chat_id
+        elif action == "delete_chat":
+            self.chats.delete(chat_id)
+            if chat_id != self.chat_id:
+                return self.chats_event()
+            self.chat_id = self.chats.new()
+        elif action == "delete_all_chats":
+            self.chats.delete_all()
+            self.chat_id = self.chats.new()
+        else:
+            return
+        self.chats.set_current(self.chat_id)
+        self.history = self.chat_messages()
+        self.hearing.recent.clear()   # don't treat the first thing you say as a repeat
+        self.carry = ""
+        log("memory", f"{action.replace('_', ' ')}: {self.chat_id}")
+        self.show_chat()
+
+    def hearing_context(self) -> str:
+        """The tail of the conversation, as a hint for Whisper: after talking about GitHub
+        repos it hears 'repo', not 'depot'. (Whisper only uses the end of its prompt.)"""
+        recent = [m["content"] for m in self.history if m["role"] in ("user", "assistant")][-2:]
+        words = " ".join(recent).split()
+        return " ".join(words[-40:])
+
+    def standalone(self, text: str) -> str:
+        """Rewrite a follow-up as a complete question using the conversation, the way
+        Perplexica does before searching: 'which is trending today?' -> 'Which GitHub
+        repositories are trending today?'. Also fixes misheard words from context."""
+        recent = [m for m in self.history[:-1] if m["role"] in ("user", "assistant")][-6:]
+        if not recent:
+            return text
+        convo = "\n".join(f"{m['role']}: {m['content'][:300]}" for m in recent)
+        try:
+            r = self.client.chat(model=self.llm, think=False, options={"temperature": 0,
+                                 "num_predict": 60}, messages=[
+                {"role": "system", "content": rewrite_prompt()},
+                {"role": "user", "content": f"Conversation:\n{convo}\n\nLatest message: {text}"}])
+            out = r.message.content.strip().strip('"').split("\n")[0]
+            return out if 3 < len(out) < 300 else text
+        except Exception as e:
+            log("lookup", f"couldn't rewrite the question: {e}")
+            return text
+
+    def profile_event(self) -> None:
+        self.hub.event("profile", voice=self.voice.enrolled, words=self.words.items,
+                       enrolling=self.voice.enrolling is not None,
+                       upgraded=sorted(self.hearing.upgraded),
+                       corrections=self.hearing.count, settings=self.settings.values,
+                       reply_languages=REPLY_LANGUAGES)
+
+    @staticmethod
+    def quality(result: dict) -> dict:
+        """Whisper's confidence for a transcript, averaged over its segments by length."""
+        segs = [s for s in result.get("segments", []) if s.get("text", "").strip()]
+        if not segs:
+            return {}
+        weights = [max(len(s["text"]), 1) for s in segs]
+        avg = lambda key: sum(s.get(key, 0) * w for s, w in zip(segs, weights)) / sum(weights)
+        return {"logprob": avg("avg_logprob"), "no_speech": avg("no_speech_prob"),
+                "ratio": max(s.get("compression_ratio", 1) for s in segs)}
+
+    def known_languages(self) -> set[str]:
+        """Languages you actually speak: English and Hindi, plus any you use with confidence."""
+        locked = self.settings["reply_language"]
+        extra = {locked} if locked not in ("auto", "hinglish") else set()
+        return {"en", "hi"} | extra | {l for l, n in self.lang_counts.items() if n >= 2}
+
+    def transcribe(self, audio: np.ndarray, prompt: str | None = None, model: str | None = None,
+                   language: str | None = None) -> str:
+        import mlx_whisper
+
+        glossary = self.words.whisper_prompt()
+        full_prompt = " ".join(p for p in (self.hearing_context(), prompt, glossary) if p) or None
+
+        def run(lang):
+            return on_mlx(mlx_whisper.transcribe, audio, path_or_hf_repo=model or self.whisper,
+                          language=lang, initial_prompt=full_prompt,
+                          condition_on_previous_text=False)
+
+        if model is not None:  # a specific model, e.g. the better one for re-checking
+            result = run(language or self.language)
+            lang = result.get("language") or language or "en"
+            if lang == "ur":  # same Hindi-as-Urdu rule as below: Devanagari, not Urdu script
+                result, lang = run("hi"), "hi"
+            self.heard_lang = lang
+            self.heard_quality = self.quality(result)
+            return result["text"].strip()
+
+        result = run(self.language)
+        lang = result.get("language") or self.language or "en"
+        self.heard_quality = self.quality(result)
+        if lang == "ur":
+            # Spoken Hindi/Hinglish often gets detected as Urdu: same speech, other script.
+            result, lang = run("hi"), "hi"
+        if (lang in self.hearing.upgraded and model is None and self.hearing.ready
+                and self.settings["auto_upgrade"]):
+            # The assistant kept mishearing you in this language, so it uses the better model for it.
+            return self.transcribe(audio, prompt=prompt, model=self.hearing.better, language=lang)
+        self.heard_lang = lang
+        return result["text"].strip()
+
+    def screen(self, text: str, audio: np.ndarray, voiced_secs: float) -> tuple[str, str]:
+        """Check a fresh transcript for yawns, noise and made-up words.
+        Returns (text, why); why is '' when it's real speech."""
+        if not self.settings["ignore_noise"]:
+            return text, ""
+        q, lang = self.heard_quality, self.heard_lang
+        known = self.known_languages()
+        why = heard_noise(text, q, lang, known, voiced_secs)
+        said = re.sub(r"[^\w\s]", "", text.lower()).split()
+        hint = " ".join(re.sub(r"[^\w\s]", "", self.hearing_context().lower()).split())
+        if not why and len(said) >= 4 and " ".join(said) in hint:
+            why = "copied from the conversation hint"  # Whisper echoing its prompt on noise
+        if why.startswith("unexpected language"):
+            # Short words get misdetected ("Stop." as Arabic): retry in your usual
+            # language and keep it only if Whisper is sure this time.
+            usual = max(known, key=lambda l: (self.lang_counts.get(l, 0), l == "en"))
+            retry = self.transcribe(audio, language=usual, model=self.whisper)
+            rq = self.heard_quality
+            # One or two words always score lower: give them a fairer bar.
+            bar = -1.0 if len(retry.split()) <= 2 else -0.6
+            if (retry.lower().strip(" .!?,") not in HALLUCINATIONS
+                    and rq.get("logprob", -9) > bar
+                    and not heard_noise(retry, rq, usual, known, voiced_secs)):
+                log("hearing", f"{text!r} was {usual!r}: {retry!r}")
+                text, why, q, lang = retry, "", rq, usual
+                self.heard_lang = usual
+        if not why and q.get("logprob", -1) > -0.4:  # clearly heard: you speak this language
+            self.lang_counts[lang] = self.lang_counts.get(lang, 0) + 1
+        return text, why
+
+    def run(self) -> None:
+        while True:
+            kind, payload, info = self.inbox.get()
+            if kind == "chat":
+                self.chat_command(payload, info)
+                continue
+            if kind == "audio" and self.voice.enrolling is not None:
+                self.enroll_clip(info)
+                continue
+            if kind == "audio":
+                ok, sim = self.voice.check(info["vaudio"], info["voiced"])
+                if not ok:
+                    log("voice", f"not your voice (match {sim:.2f}), ignoring")
+                    self.listener.learn_room(info)
+                    self.hub.event("ignored", similarity=round(sim, 2))
+                    self.hub.event("state", state="idle")
+                    continue
+                far = self.listener.distant(info)
+                if far:
+                    log("hearing", f"ignored a distant voice: {far}")
+                    self.hub.event("ignored", reason="it sounded far away or too quiet")
+                    self.hub.event("state", state="idle")
+                    continue
+                if "loud" in info:
+                    log("level", f"voice {info['loud']:.0f} dB, room {info['room']:.0f} dB"
+                        + (f", you usually {self.listener.you_db:.0f} dB"
+                           if self.listener.you_db is not None else ""))
+                self.hub.event("state", state="transcribing")
+                text = self.transcribe(payload)
+                if text.lower().strip(" .!?,") in HALLUCINATIONS:
+                    self.hub.event("state", state="idle")
+                    continue
+                text, why = self.screen(text, payload, info["voiced"])
+                if why:
+                    log("hearing", f"ignored {text!r}: {why}")
+                    self.hub.event("ignored", reason="I couldn't make out the words")
+                    self.hub.event("state", state="idle")
+                    continue
+                self.listener.learn_level(info)
+            else:
+                text = payload
+            audio = payload if kind == "audio" else info.get("audio")
+            shown = text
+            if audio is not None:
+                text, shown = self.hearing.check_correction(text, audio, self.heard_lang, self)
+            locked = self.settings["reply_language"]
+            if locked != "auto":
+                self.speaker.latin_lang = LATIN_LANGS.get(locked, "en-us")
+            elif kind != "text":
+                self.speaker.latin_lang = LATIN_LANGS.get(self.heard_lang, "en-us")
+            if self.carry:
+                text = f"{self.carry} {text}"
+                self.hub.event("retract", id=self.carry_id)
+                self.carry = ""
+            print(f"\033[1;36mYou:\033[0m {text}", flush=True)
+            self.turn += 1
+            self.hub.event("user", text=shown, id=f"u{self.turn}")
+            msg = {"role": "user", "content": text}
+            self.history.append(msg)
+            if audio is not None:
+                self.hearing.remember(f"u{self.turn}", audio, shown, self.heard_lang, msg)
+            if locked == "auto":
+                self.note = language_note(text, None if kind == "text" else self.heard_lang)
+            else:
+                self.note = locked_language_note(locked)
+            if not self.settings["indian_pronunciation"]:
+                self.note = self.note.replace("; write only Indian names (people, places, foods) "
+                                              "in Devanagari", "")
+            self.listener.interrupted.clear()
+            self.speaker.busy = True
+            try:
+                self.respond()
+            except Exception as e:
+                log("error", str(e))
+                self.hub.event("error", message=str(e))
+            finally:
+                self.speaker.busy = False
+            self.save_chat()
+            self.chats_event()
+            threading.Thread(target=self._mark_idle, args=(self.turn,), daemon=True).start()
+
+    def pause_for_barge_in(self) -> None:
+        """You started talking over the assistant: pause it until we know what you said."""
+        self.speaker.pause()
+        self.hub.event("state", state="listening")
+
+    def enroll_clip(self, info: dict) -> None:
+        count, done, problem = self.voice.add_enroll_clip(info["vaudio"], info["voiced"])
+        self.hub.event("enroll", step=count, total=VoiceID.ENROLL_CLIPS, done=done, problem=problem)
+        self.hub.event("state", state="idle")
+        if done:
+            log("voice", "learned your voice")
+            self.profile_event()
+            self.speaker.say("Got it. I'll know your voice from now on.")
+
+    def judge_barge_in(self, audio: np.ndarray, info: dict) -> None:
+        voiced_secs = info["voiced"]
+        ok, sim = self.voice.check(info["vaudio"], voiced_secs)
+        if not ok:
+            log("voice", f"someone else talked over the assistant (match {sim:.2f}), resuming")
+            self.listener.learn_room(info)
+            self.speaker.resume()
+            self.hub.event("ignored", similarity=round(sim, 2))
+            self.hub.event("state", state="speaking" if self.speaker.speaking else "idle")
+            return
+        far = self.listener.distant(info)
+        if "loud" in info:
+            log("level", f"talk-over voice {info['loud']:.0f} dB"
+                + (f", you usually {self.listener.you_db:.0f} dB"
+                   if self.listener.you_db is not None else ""))
+        if far:
+            log("hearing", f"ignored a distant voice while the assistant talked: {far}, resuming")
+            self.speaker.resume()
+            self.hub.event("state", state="speaking" if self.speaker.speaking else "idle")
+            return
+        text = self.transcribe(audio, prompt=FILLER_PROMPT) if voiced_secs > 0.2 else ""
+        why = ""
+        if text:
+            # Echo of the assistant's own voice plus room noise makes Whisper invent words here too.
+            text, why = self.screen(text, audio, voiced_secs)
+        if why:
+            log("hearing", f"ignored {text!r} while the assistant talked: {why}, resuming")
+            self.speaker.resume()
+            self.hub.event("state", state="speaking" if self.speaker.speaking else "idle")
+        elif is_real_interruption(text, voiced_secs):
+            self.listener.learn_level(info)
+            log("you", f"interrupted: {text}")
+            self.stop()
+            self.inbox.put(("heard", text, {**info, "audio": audio, "lang": self.heard_lang}))
+        else:
+            log("you", f"ignored {text!r}, resuming")
+            self.speaker.resume()
+            self.hub.event("state", state="speaking" if self.speaker.speaking else "idle")
+
+    def stop(self) -> None:
+        """Stop the assistant mid-reply (you talked over it, typed, or pressed stop)."""
+        was_speaking = self.speaker.speaking
+        self.listener.interrupted.set()
+        self.speaker.interrupt()
+        # If the reply was already fully written, mark it as cut off.
+        if was_speaking and not self.speaker.busy and self.history \
+                and self.history[-1]["role"] == "assistant" \
+                and not self.history[-1].get("interrupted"):
+            self.history[-1]["interrupted"] = True
+            self.hub.event("interrupted", id=f"a{self.turn}")
+
+    def _mark_idle(self, turn: int) -> None:
+        while self.speaker.speaking and turn == self.turn:
+            time.sleep(0.1)
+        if turn == self.turn and self.inbox.empty() and not self.listener.capturing:
+            self.hub.event("state", state="idle")
+
+    def lookup(self, kind: str, query: str) -> str:
+        """Fetch live data before the model answers; returns a note for the model."""
+        if kind == "weather" and not query:
+            return ("The user asked about the weather but you don't know their city. Ask which "
+                    "city; don't guess the weather.")
+        self.hub.event("state", state="searching", query=query)
+        if self.settings["search_filler"]:
+            self.speaker.say("Let me check." if kind == "weather" else "Let me look that up.")
+        if kind == "trending":
+            log("search", "GitHub trending first")
+            self.hub.event("state", state="searching", query="GitHub trending")
+            results = search.github_trending()
+            if results:
+                self.hub.event("search", id=f"s{self.turn}", query="GitHub trending today",
+                               results=[{"title": r["title"], "href": r["href"], "body": r["body"]}
+                                        for r in results])
+                return ("Live list of today's trending GitHub repositories, from "
+                        "github.com/trending (answer from this; name the repos as owner/name "
+                        "and say what they do):\n\n" + format_results(results))
+            return "Couldn't load GitHub Trending right now. Say so; don't guess repo names."
+        if kind == "weather":
+            log("search", f"weather first: {query}")
+            found = search.weather(query)
+            if found:
+                self.hub.event("search", id=f"s{self.turn}", query=query, results=[
+                    {"title": f"Weather in {found['place']}", "href": found["href"],
+                     "body": found["text"].split("\n", 1)[1]}])
+                return ("Live weather for the user's question (answer from this; it's current):\n"
+                        + found["text"])
+            return (f"Couldn't find a place called '{query}' for the weather. Ask which city "
+                    "they mean; don't guess.")
+        log("search", f"looking up first: {query}")
+        results = search.web_search(query, read=self.settings["read_pages"])
+        self.hub.event("search", id=f"s{self.turn}", query=query, results=[
+            {"title": r["title"], "href": r["href"], "body": r["body"], "date": r.get("date", "")}
+            for r in results])
+        return ("You already searched the web for the user's question. Use these results; "
+                "search again only if they don't cover it.\n\n" + format_results(results))
+
+    def respond(self) -> None:
+        interrupted = self.listener.interrupted
+        sys_msg = system_prompt(self.settings)
+        if self.words.items:
+            sys_msg += ("\nNames and words the user uses (spell them exactly like this): "
+                        + ", ".join(self.words.items) + ".")
+        messages = [{"role": "system", "content": sys_msg}]
+        for m in self.history[-20:]:  # the model sees the last 10 exchanges
+            messages.append({"role": m["role"], "content": m["content"]})
+            if m.get("interrupted"):  # a separate note: nothing in her own words to copy
+                messages.append({"role": "system", "content": "(The user interrupted you here.)"})
+        messages.append({"role": "system", "content": self.note})
+        locked = self.settings["reply_language"]
+        last_user = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), "")
+        if locked == "auto":
+            locked = auto_lock(last_user)
+        retried = gave_up = False
+        reply_id = f"a{self.turn}"
+        spoken = ""
+        # What she said lately, so she doesn't say it again (unless you asked her to).
+        earlier = [] if ASKED_REPEAT.search(last_user) else recent_sentences(self.history[:-1])
+        skipped: list[str] = []
+        asked_again = False
+
+        def repeat(sentence: str) -> bool:
+            if said_before(sentence, earlier):
+                skipped.append(sentence)
+                log("reply", f"skipped a repeat: {sentence[:80]!r}")
+                return True
+            earlier.append(sentence_key(sentence))  # also no repeats within this reply
+            return False
+
+        self.hub.event("state", state="thinking")
+        question = last_user
+        if may_need_lookup(last_user) and not interrupted.is_set():
+            question = self.standalone(last_user)
+            if question != last_user:
+                log("lookup", f"understood as: {question!r}")
+                messages.append({"role": "system", "content":
+                                 f"(In context, the user means: {question})"})
+        if (need := lookup_first(question, self.settings)) and not interrupted.is_set():
+            messages.append({"role": "system", "content": self.lookup(*need)})
+        for _round in range(4):  # a couple of searches, plus one retry after a repeat
+            buffer, full, tool_calls = "", "", []
+            retry_lock = False
+            tools = [t for t in TOOLS if self.settings[TOOL_SETTING[t["function"]["name"]]]]
+            stream = self.client.chat(model=self.llm, messages=messages, tools=tools or None,
+                                      stream=True,
+                                      think=False)
+            for chunk in stream:
+                if interrupted.is_set() or retry_lock:
+                    break
+                msg = chunk.message
+                if msg.tool_calls:
+                    tool_calls.extend(msg.tool_calls)
+                if msg.content:
+                    buffer += msg.content
+                    full += msg.content
+                    # Speak each complete sentence as soon as it arrives.
+                    while (m := SENTENCE_END.match(buffer)) and len(m.group(1)) > 1:
+                        buffer = buffer[m.end():]
+                        sentence = tidy_sentence(m.group(1))
+                        if not sentence.strip() or repeat(sentence):
+                            continue
+                        if breaks_language_lock(sentence, locked) and not gave_up:
+                            if not spoken.strip() and not retried:
+                                retry_lock = True  # nothing said yet: regenerate the reply
+                                break
+                            if spoken.strip():
+                                continue           # mid-reply: just drop that sentence
+                            gave_up = True  # retried and still wrong: answer anyway
+                        self.speaker.say(sentence)
+                        spoken += sentence + m.group(2)
+                        self.hub.event("assistant", id=reply_id, text=spoken.strip())
+                        self.hub.event("state", state="speaking")
+            if interrupted.is_set():
+                if not spoken.strip():
+                    # Cut off before saying anything: you were still talking, so keep your
+                    # words and join them with what you say next.
+                    self.carry = self.history.pop()["content"]
+                    self.carry_id = f"u{self.turn}"
+                    return
+                # Remember only what she got to say.
+                self.history.append({"role": "assistant", "content": spoken, "interrupted": True})
+                self.hub.event("assistant", id=reply_id, text=spoken.strip(), interrupted=True)
+                return
+            if retry_lock:
+                retried = True
+                log("language", f"reply broke the {locked!r} lock, regenerating")
+                messages.append({"role": "system", "content": "Your last reply was in the wrong "
+                                 "language. " + (self.note if self.settings["reply_language"]
+                                                 == "auto" else locked_language_note(locked))})
+                continue
+            buffer = tidy_sentence(buffer)
+            if breaks_language_lock(buffer, locked) and spoken.strip() and not gave_up:
+                buffer = ""
+            if buffer.strip() and repeat(buffer):
+                buffer = ""
+            if not buffer.strip() and not spoken.strip() and skipped and not tool_calls:
+                if not asked_again:
+                    # The whole reply was a repeat: ask once for something new.
+                    asked_again = True
+                    log("reply", "whole reply was a repeat, asking for something new")
+                    messages.append({"role": "assistant", "content": full})
+                    messages.append({"role": "system", "content":
+                                     "You already said exactly that earlier. Don't repeat it. "
+                                     "Give different information from the results (other "
+                                     "stories or details). If there's nothing else, say in one "
+                                     "short, friendly sentence that that's all you found and "
+                                     "offer to look into a topic they care about."})
+                    skipped.clear()
+                    continue
+                buffer = skipped[0]  # still a repeat: better one sentence than silence
+            if buffer.strip():
+                self.speaker.say(buffer)
+                spoken += buffer
+            if spoken.strip():
+                self.hub.event("assistant", id=reply_id, text=spoken.strip())
+                self.hub.event("state", state="speaking")
+
+            if not tool_calls:
+                print(f"\033[1;35m{assistant_name()}:\033[0m {spoken.strip()}", flush=True)
+                self.history.append({"role": "assistant", "content": spoken.strip() or full})
+                return
+
+            messages.append({"role": "assistant", "content": full, "tool_calls": tool_calls})
+            for call in tool_calls:
+                if call.function.name == "remember_word":
+                    word = (call.function.arguments or {}).get("word", "").strip()
+                    if word:
+                        self.words.add(word)
+                        log("words", f"learned {word!r}")
+                        self.profile_event()
+                    messages.append({"role": "tool", "content": f"Saved '{word}'.",
+                                     "tool_name": "remember_word"})
+                    continue
+                args = call.function.arguments or {}
+                name = call.function.name
+                if name not in TOOL_SETTING or not self.settings[TOOL_SETTING[name]]:
+                    messages.append({"role": "tool", "tool_name": name,
+                                     "content": "That tool is switched off."})
+                    continue
+                query = (args.get("place") or self.settings["home_city"] if name == "get_weather"
+                         else args.get("query", ""))
+                log("search", f"{name}: {query}")
+                self.hub.event("state", state="searching", query=query)
+                if not spoken.strip() and self.settings["search_filler"]:
+                    self.speaker.say("Let me check." if name == "get_weather"
+                                     else "Let me look that up.")
+                if name == "get_weather":
+                    found = search.weather(query)
+                    cards = [{"title": f"Weather in {found['place']}", "href": found["href"],
+                              "body": found["text"].split("\n", 1)[1]}] if found else []
+                    content = (found["text"] if found else
+                               f"Couldn't find weather for '{query}'. Ask which city they mean.")
+                else:
+                    results = search.web_search(query, read=self.settings["read_pages"])
+                    cards = [{"title": r["title"], "href": r["href"], "body": r["body"],
+                              "date": r.get("date", "")} for r in results]
+                    content = format_results(results)
+                self.hub.event("search", id=f"s{self.turn}", query=query, results=cards)
+                messages.append({"role": "tool", "content": content, "tool_name": name})
+            self.hub.event("state", state="thinking")
+        self.history.append({"role": "assistant", "content": spoken})
+
+
+# --------------------------------------------------------------------- server
+
+def make_app(hub: Hub, brain: Brain, listener: Listener, speaker: Speaker) -> web.Application:
+    stop_assistant = brain.stop
+
+    async def ws_handler(request: web.Request):
+        ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
+        await ws.prepare(request)
+        if hub.ws is not None and not hub.ws.closed:
+            # One tab at a time. Code 4001 tells the old tab not to reconnect.
+            await hub.ws.close(code=4001, message=b"opened in another tab")
+        hub.ws = ws
+        log("ui", "browser connected")
+        await ws.send_str(json.dumps({"type": "hello", "gen": speaker.gen}))
+        brain.profile_event()
+        # Show the current chat, and the list of past chats.
+        for i, m in enumerate(brain.history):
+            if m["role"] in ("user", "assistant") and m.get("content"):
+                await ws.send_str(json.dumps({"type": m["role"], "id": f"p{i}",
+                                              "text": m["content"]}))
+        await ws.send_str(json.dumps({"type": "chats", "current": brain.chat_id,
+                                      "items": brain.chats.list()}))
+        greeted = False
+        async for msg in ws:
+            if msg.type == WSMsgType.BINARY:
+                listener.feed(msg.data)
+            elif msg.type == WSMsgType.TEXT:
+                data = json.loads(msg.data)
+                kind = data.get("type")
+                if kind == "start":
+                    log("ui", "microphone started")
+                if kind == "start" and not greeted:
+                    greeted = True
+                    if brain.settings["greeting"]:
+                        speaker.say(f"Hi, I'm {assistant_name()}. What can I do for you?")
+                elif kind == "text" and data.get("text", "").strip():
+                    if speaker.speaking:
+                        stop_assistant()
+                    brain.inbox.put(("text", data["text"].strip(), {}))
+                elif kind == "interrupt":
+                    stop_assistant()
+                    hub.event("state", state="idle")
+                elif kind == "enroll":
+                    stop_assistant()
+                    brain.voice.start_enroll()
+                    hub.event("enroll", step=0, total=VoiceID.ENROLL_CLIPS, done=False, problem="",
+                              sentences=[t.format(name=assistant_name()) for t in VoiceID.SENTENCES])
+                    brain.profile_event()
+                elif kind == "enroll_cancel":
+                    brain.voice.enrolling = None
+                    brain.profile_event()
+                elif kind == "forget_voice":
+                    brain.voice.forget()
+                    brain.profile_event()
+                elif kind == "settings":
+                    brain.update_settings(data.get("values", {}))
+                elif kind in ("new_chat", "open_chat", "delete_chat", "delete_all_chats"):
+                    if kind != "delete_chat" or data.get("id") == brain.chat_id:
+                        stop_assistant()
+                    brain.inbox.put(("chat", kind, {"id": data.get("id", "")}))
+                elif kind == "words":
+                    brain.words.set(data.get("words", []))
+                    brain.profile_event()
+        if hub.ws is ws:
+            hub.ws = None
+            stop_assistant()
+        log("ui", "browser disconnected")
+        return ws
+
+    async def index(_request):
+        return web.FileResponse(WEB_DIST / "index.html")
+
+    app = web.Application()
+    app.router.add_get("/ws", ws_handler)
+    if WEB_DIST.exists():
+        app.router.add_get("/", index)
+        app.router.add_static("/", WEB_DIST)
+    return app
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="VibeBuddy, a local voice assistant")
+    p.add_argument("--llm", default="qwen3:8b", help="Ollama model (must support tools)")
+    p.add_argument("--whisper", default="mlx-community/whisper-large-v3-turbo",
+                   help="MLX Whisper model repo")
+    p.add_argument("--better-whisper", default="mlx-community/whisper-large-v3-mlx",
+                   help="Slower, more accurate model used to re-check when you were misheard")
+    p.add_argument("--language", default="auto",
+                   help="Language you speak: 'auto' detects it each time, or e.g. en, hi")
+    p.add_argument("--voice", default=None,
+                   help="Kokoro voice: hf_alpha, hf_beta (Indian female), hm_omega, hm_psi "
+                        "(Indian male), af_heart, af_bella (American)")
+    p.add_argument("--speed", type=float, default=None)
+    p.add_argument("--silence-ms", type=int, default=None, help="How long a pause ends your turn")
+    p.add_argument("--barge-in-ms", type=int, default=500,
+                   help="How long you must talk over the assistant before it pauses to listen")
+    p.add_argument("--barge-in-db", type=float, default=-42,
+                   help="How loud (dBFS) your voice must be to count while the assistant talks")
+    p.add_argument("--voice-threshold", type=float, default=0.45,
+                   help="How closely a voice must match yours once the assistant has learned it (0-1)")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-browser", action="store_true", help="Don't open the browser")
+    args = p.parse_args()
+
+    if not WEB_DIST.exists():
+        log("setup", "web/dist not found: run `cd web && npm run build`, or use `npm run dev`")
+
+    hub = Hub()
+    language = None if args.language == "auto" else args.language
+    overrides = {k: v for k, v in {"voice": args.voice, "speed": args.speed,
+                                   "silence_ms": args.silence_ms}.items() if v is not None}
+    settings = Settings(overrides)
+    log("setup", "loading models...")
+    speaker = Speaker(hub, settings)
+    brain = Brain(hub, speaker, args.llm, args.whisper, language,
+                  VoiceID(args.voice_threshold, settings), Words(), args.better_whisper, settings)
+    try:
+        brain.client.show(args.llm)
+    except Exception as e:
+        sys.exit(f"Can't reach Ollama model '{args.llm}': {e}\n"
+                 f"Start Ollama (`ollama serve`) and `ollama pull {args.llm}`.")
+    brain.warm_up()
+    listener = Listener(hub, speaker, brain.inbox, settings, args.barge_in_ms,
+                        args.barge_in_db, brain.pause_for_barge_in, brain.judge_barge_in,
+                        brain.stop)
+    brain.listener = listener
+    threading.Thread(target=brain.run, daemon=True).start()
+
+    async def serve():
+        hub.loop = asyncio.get_running_loop()
+        runner = web.AppRunner(make_app(hub, brain, listener, speaker))
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", args.port).start()
+        url = f"http://localhost:{args.port}"
+        log("ready", f"open {url} and press Start")
+        if not args.no_browser and WEB_DIST.exists():
+            webbrowser.open(url)
+        await asyncio.Event().wait()
+
+    try:
+        asyncio.run(serve())
+    except KeyboardInterrupt:
+        print("\nBye!")
+
+
+if __name__ == "__main__":
+    main()
