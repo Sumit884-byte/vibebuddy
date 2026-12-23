@@ -1,19 +1,40 @@
 # VibeBuddy
 
-A voice assistant that runs on your Mac. You name it whatever you like. It's always listening, so you just talk, and you can talk over it at any time. It speaks Hindi, Hinglish, English and other languages, learns your voice and your words, and can search the web. It comes as a Mac app with a shadcn/ui + Magic UI interface.
+A voice assistant that runs on your own computer: macOS, Windows or Linux. You name it whatever you like. It's always listening, so you just talk, and you can talk over it at any time. It speaks Hindi, Hinglish, English and other languages, learns your voice and your words, and can search the web. It comes as a desktop app with a shadcn/ui + Magic UI interface.
 
 ```
 mic (echo-cancelled, in the app window) ──► vibebuddy.py
    VAD → voice check (sherpa-onnx) → Whisper turbo (re-check: large-v3) → Ollama qwen3:8b
+   (Whisper runs on MLX on Apple Silicon, and on faster-whisper on Windows, Linux and Intel Macs)
    (+ web_search, get_weather, remember_word) → Kokoro TTS, with pronunciation chosen per script
 speakers ◄─────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Everything runs on your Mac except web search (Yahoo, Bing, Google and others through `ddgs`) and weather (Open-Meteo, no key needed).
+Everything runs on your computer except web search (Yahoo, Bing, Google and others through `ddgs`) and weather (Open-Meteo, no key needed).
 
 ## Run
 
-**Native Mac app (recommended)**
+You need [uv](https://docs.astral.sh/uv/), [Node.js](https://nodejs.org) 20+ and [Ollama](https://ollama.com) with the model pulled (`ollama pull qwen3:8b`). The speech models download on first start.
+
+**Windows**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1   # add -Desktop for a desktop shortcut too
+```
+
+It installs everything and adds **VibeBuddy** to the Start Menu. It opens in its own Edge window (Chrome works too). Allow the microphone the first time. An NVIDIA GPU makes hearing faster, but the CPU works. Logs go to `%LOCALAPPDATA%\VibeBuddy\Logs`.
+
+**Linux**
+
+```sh
+./scripts/install_linux.sh
+```
+
+It installs everything and adds **VibeBuddy** to your app menu. It opens in its own Chrome, Chromium, Edge or Brave window, or in your default browser if none of these is installed. Logs go to `~/.local/state/vibebuddy`.
+
+On both, closing the window stops VibeBuddy. You can also run it with `uv run app.py`.
+
+**Native Mac app (recommended on Mac)**
 
 ```sh
 ./scripts/make_native_app.sh --install   # builds the SwiftUI app in mac/ and installs it to /Applications

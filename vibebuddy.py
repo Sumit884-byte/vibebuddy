@@ -17,6 +17,7 @@ import datetime as dt
 import difflib
 import json
 import os
+import platform
 import queue
 import re
 import struct
@@ -211,8 +212,7 @@ def _language_note(text: str, heard_lang: str | None) -> str:
         return ("The user is writing Hinglish in Latin letters. Reply in casual Hinglish, "
                 "with Hindi words in Devanagari and English words in Latin letters.")
     if heard_lang and heard_lang != "en":
-        from mlx_whisper.tokenizer import LANGUAGES
-        name = LANGUAGES.get(heard_lang, heard_lang).title()
+        name = language_name(heard_lang)
         return f"The user is speaking {name}. Reply only in {name}, in its native script."
     if heard_lang == "en" or re.fullmatch(r"[\x00-\x7F]*", text):
         return ("The user is speaking English. Reply in English; write only Indian names "
@@ -1175,17 +1175,85 @@ class Listener:
 # ---------------------------------------------------------------------- brain
 
 _WHISPER_CACHE: dict = {}
-# MLX ties GPU streams to the thread that created them, so every Whisper call (loading and
-# transcribing, with either model) runs on this one long-lived thread.
-MLX_THREAD = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx")
+
+# Hearing runs on MLX Whisper on Apple Silicon Macs (fast, on the GPU), and on faster-whisper
+# (CTranslate2: NVIDIA GPU if there is one, otherwise the CPU) on Windows, Linux and Intel Macs.
+USE_MLX = (sys.platform == "darwin" and platform.machine() == "arm64"
+           and os.environ.get("VIBEBUDDY_WHISPER") != "faster")
+
+# The same models under their faster-whisper names.
+FASTER_NAMES = {
+    "mlx-community/whisper-large-v3-turbo": "large-v3-turbo",
+    "mlx-community/whisper-large-v3-mlx": "large-v3",
+}
+
+# Every Whisper call (loading and transcribing, with either model) runs on this one thread:
+# MLX ties GPU streams to the thread that created them, and it keeps the CPU backend tidy too.
+WHISPER_THREAD = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper")
 
 
-def on_mlx(fn, *args, **kwargs):
-    return MLX_THREAD.submit(fn, *args, **kwargs).result()
+def on_whisper_thread(fn, *args, **kwargs):
+    return WHISPER_THREAD.submit(fn, *args, **kwargs).result()
+
+
+def whisper_model_name(model: str) -> str:
+    return model if USE_MLX else FASTER_NAMES.get(model, model)
+
+
+def language_name(code: str) -> str:
+    try:
+        from mlx_whisper.tokenizer import LANGUAGES
+    except ImportError:
+        try:
+            from faster_whisper.tokenizer import LANGUAGES  # type: ignore[attr-defined]
+        except ImportError:
+            LANGUAGES = {}
+    return (LANGUAGES.get(code) or REPLY_LANGUAGES.get(code) or code).title()
+
+
+def _faster_model(name: str):
+    if name not in _WHISPER_CACHE:
+        import ctranslate2
+        from faster_whisper import WhisperModel
+
+        gpu = ctranslate2.get_cuda_device_count() > 0
+        log("hearing", f"loading {name} on the {'GPU' if gpu else 'CPU'}")
+        _WHISPER_CACHE[name] = WhisperModel(name, device="cuda" if gpu else "cpu",
+                                            compute_type="float16" if gpu else "int8")
+    return _WHISPER_CACHE[name]
+
+
+def whisper_transcribe(audio: np.ndarray, model: str, language: str | None,
+                       initial_prompt: str | None) -> dict:
+    """Transcribes 16 kHz float32 audio. Returns MLX Whisper's result shape on every platform:
+    {"text", "language", "segments": [{"text", "avg_logprob", "no_speech_prob",
+    "compression_ratio"}]}."""
+    name = whisper_model_name(model)
+    if USE_MLX:
+        import mlx_whisper
+
+        return on_whisper_thread(mlx_whisper.transcribe, audio, path_or_hf_repo=name,
+                                 language=language, initial_prompt=initial_prompt,
+                                 condition_on_previous_text=False)
+
+    def run():
+        segments, info = _faster_model(name).transcribe(
+            audio, language=language, initial_prompt=initial_prompt,
+            condition_on_previous_text=False, beam_size=5)
+        segs = [{"text": sg.text, "avg_logprob": sg.avg_logprob,
+                 "no_speech_prob": sg.no_speech_prob, "compression_ratio": sg.compression_ratio}
+                for sg in segments]
+        return {"text": "".join(sg["text"] for sg in segs), "language": info.language,
+                "segments": segs}
+
+    return on_whisper_thread(run)
 
 
 def keep_whisper_models_loaded() -> None:
-    """mlx-whisper keeps one model in memory; keep both (fast + better) instead."""
+    """mlx-whisper keeps one model in memory; keep both (fast + better) instead.
+    (faster-whisper models are cached in _WHISPER_CACHE already.)"""
+    if not USE_MLX:
+        return
     import importlib
 
     t = importlib.import_module("mlx_whisper.transcribe")
@@ -1199,7 +1267,10 @@ def keep_whisper_models_loaded() -> None:
 
 
 def preload_whisper(model_path: str) -> None:
-    """Download a Whisper model in this thread (slow, no GPU), then load it on the MLX thread."""
+    """Download a Whisper model in this thread (slow), then load it on the Whisper thread."""
+    if not USE_MLX:
+        on_whisper_thread(_faster_model, whisper_model_name(model_path))
+        return
     import importlib
 
     import mlx.core as mx
@@ -1213,7 +1284,7 @@ def preload_whisper(model_path: str) -> None:
         if key not in _WHISPER_CACHE:
             _WHISPER_CACHE[key] = t.load_model(model_path, dtype=mx.float16)
 
-    on_mlx(load)
+    on_whisper_thread(load)
 
 
 # Stock sign-offs small models add to everything; dropped before speaking.
@@ -1545,15 +1616,11 @@ class Brain:
 
     def transcribe(self, audio: np.ndarray, prompt: str | None = None, model: str | None = None,
                    language: str | None = None) -> str:
-        import mlx_whisper
-
         glossary = self.words.whisper_prompt()
         full_prompt = " ".join(p for p in (self.hearing_context(), prompt, glossary) if p) or None
 
         def run(lang):
-            return on_mlx(mlx_whisper.transcribe, audio, path_or_hf_repo=model or self.whisper,
-                          language=lang, initial_prompt=full_prompt,
-                          condition_on_previous_text=False)
+            return whisper_transcribe(audio, model or self.whisper, lang, full_prompt)
 
         if model is not None:  # a specific model, e.g. the better one for re-checking
             result = run(language or self.language)
@@ -2048,7 +2115,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description="VibeBuddy, a local voice assistant")
     p.add_argument("--llm", default="qwen3:8b", help="Ollama model (must support tools)")
     p.add_argument("--whisper", default="mlx-community/whisper-large-v3-turbo",
-                   help="MLX Whisper model repo")
+                   help="Whisper model (MLX repo on Apple Silicon; mapped to faster-whisper "
+                        "elsewhere, or give a faster-whisper name like large-v3-turbo)")
     p.add_argument("--better-whisper", default="mlx-community/whisper-large-v3-mlx",
                    help="Slower, more accurate model used to re-check when you were misheard")
     p.add_argument("--language", default="auto",
