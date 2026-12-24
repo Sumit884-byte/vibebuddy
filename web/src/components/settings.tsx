@@ -29,6 +29,8 @@ const GROUPS: { title: string; toggles: Toggle[] }[] = [
       { key: "personality", label: "Personality", hint: "Warm, playful, has favourites and opinions. Off: neutral assistant." },
       { key: "greeting", label: "Greeting", hint: "Say hi when you press Start." },
       { key: "remember_chat", label: "Remember our conversations", hint: "Save every chat on this Mac so you can reopen it from Chats. Off: new chats aren't saved." },
+      { key: "expressive_voice", label: "Expressive voice", hint: "Laughs, sighs and moods (happy, angry, whispering…), in English and Hindi, in your chosen voice. Apple Silicon Macs; the first start downloads about 2 GB. Speaking speed applies to the standard voice only." },
+      { key: "deep_thinking", label: "Think deeply", hint: "Reason step by step before answering hard questions (why, how, compare, maths, plans) or when you say “think carefully” / “soch ke batao”. Takes a few seconds longer." },
       { key: "learn_words", label: "Learn words by voice", hint: "“{name}, remember the name …” saves it." },
     ],
   },
@@ -38,7 +40,7 @@ const GROUPS: { title: string; toggles: Toggle[] }[] = [
       { key: "web_search", label: "Web search", hint: "Look things up for news, scores, prices and facts, across several search engines." },
       { key: "read_pages", label: "Read the top pages", hint: "Open the best results for details instead of only snippets. Adds about a second.", needs: "web_search" },
       { key: "weather", label: "Live weather", hint: "Current weather and a 3-day forecast from Open-Meteo." },
-      { key: "search_filler", label: "“Let me look that up”", hint: "Say something while searching." },
+      { key: "search_filler", label: "“Let me look that up”", hint: "Say something while searching or thinking." },
     ],
   },
   {

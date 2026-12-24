@@ -2,15 +2,27 @@
 
 A voice assistant that runs on your own computer: macOS, Windows or Linux. You name it whatever you like. It's always listening, so you just talk, and you can talk over it at any time. It speaks Hindi, Hinglish, English and other languages, learns your voice and your words, and can search the web. It comes as a desktop app with a shadcn/ui + Magic UI interface.
 
+![VibeBuddy: the voice orb, with a chat showing a live weather lookup and a thought-through answer](docs/screenshots/chat.png)
+
 ```
 mic (echo-cancelled, in the app window) ──► vibebuddy.py
    VAD → voice check (sherpa-onnx) → Whisper turbo (re-check: large-v3) → Ollama qwen3:8b
    (Whisper runs on MLX on Apple Silicon, and on faster-whisper on Windows, Linux and Intel Macs)
-   (+ web_search, get_weather, remember_word) → Kokoro TTS, with pronunciation chosen per script
+   (+ web_search, get_weather, remember_word) → Chatterbox (laughs, moods; Apple Silicon) or Kokoro TTS
 speakers ◄─────────────────────────────────────────────────────────────────────────────┘
 ```
 
 Everything runs on your computer except web search (Yahoo, Bing, Google and others through `ddgs`) and weather (Open-Meteo, no key needed).
+
+## Screenshots
+
+| Settings | Chats |
+|---|---|
+| ![Settings → Features, with a switch for every feature](docs/screenshots/settings.png) | ![Chats: every conversation saved, ready to reopen](docs/screenshots/chats.png) |
+
+For hard questions it reasons first. You can open the reasoning to see how it got there:
+
+<img src="docs/screenshots/thinking.png" alt="The Thought it through card, opened, showing the assistant working out a savings question step by step" width="520">
 
 ## Run
 
@@ -65,7 +77,9 @@ Every feature has a switch under **Settings → Features**:
 | Web search | Asks several search engines at once and uses whichever answer first with relevant results. Engines that keep failing are rested for a while. Questions about news, current office holders, prices, scores and releases are looked up *before* it answers, so it doesn't answer from out-of-date memory |
 | Read the top pages | Opens the best results and keeps the paragraphs that match your question, instead of relying on snippets |
 | Live weather | Current weather and a 3-day forecast from Open-Meteo. Set a home city under Settings → You for "what's the weather?" |
-| “Let me look that up” | Says something while searching |
+| Expressive voice | Laughs, chuckles, sighs and gasps, and moods (happy, angry, sarcastic, surprised, whispering, sad) in the voice you picked. The assistant decides when: it laughs at jokes, sighs at being asked again, and gets angry if you're rude, then calms down. English uses Chatterbox Turbo's tags, and Hindi and other languages use Chatterbox multilingual's emotion intensity. Apple Silicon Macs only; the first start downloads about 2 GB, and Kokoro speaks until it's ready. Elsewhere, or with the switch off, Kokoro speaks as before |
+| Think deeply | For hard questions (why and how, comparisons, “should I…”, maths and word problems, plans) or when you say “think carefully” or “soch ke batao”, qwen3 reasons step by step before it answers. The reasoning shows live in a folding **Thinking…** card. After 40 seconds it stops and answers with what it has worked out. Simple questions skip this and stay fast |
+| “Let me look that up” | Says something while searching, and “Hmm, let me think” while thinking |
 | Personality | Warm and playful, with opinions and favourites, and consistent about what it said earlier. Off: a neutral assistant |
 | Greeting | Says hi when you press Start |
 | Your assistant's name | Call it anything (**Settings → Features**, top). It answers to that name, introduces itself with it, and saying the name while it talks stops it. New installs start as “Buddy” |

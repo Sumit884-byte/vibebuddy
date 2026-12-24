@@ -23,6 +23,7 @@ export type TimelineItem =
   | { kind: "user"; id: string; text: string; corrected?: boolean }
   | { kind: "assistant"; id: string; text: string; interrupted?: boolean }
   | { kind: "search"; id: string; query: string; results: SearchResult[] }
+  | { kind: "thought"; id: string; text: string; done: boolean }
 
 /** Captures the mic, downsamples to 16 kHz mono int16 and posts ~60 ms chunks. */
 const MIC_WORKLET = `
@@ -236,6 +237,9 @@ export function useBuddy() {
             setTimeline((t) =>
               t.map((x) => (x.kind === "assistant" && x.id === msg.id ? { ...x, interrupted: true } : x)),
             )
+            break
+          case "thought":
+            upsert({ kind: "thought", id: msg.id, text: msg.text, done: msg.done })
             break
           case "search":
             upsert({ kind: "search", id: `${msg.id}-${msg.query}`, query: msg.query, results: msg.results })

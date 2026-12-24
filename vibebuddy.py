@@ -31,6 +31,7 @@ from pathlib import Path
 
 import numpy as np
 
+import expressive
 import search
 import webrtcvad
 from aiohttp import WSMsgType, web
@@ -242,6 +243,8 @@ class Settings:
         "personality": True,         # opinions, favourites, warm and playful
         "greeting": True,            # say hi when you press Start
         "learn_words": True,         # "remember the name ..." saves words
+        "expressive_voice": True,    # laughs, sighs and moods (Chatterbox, Apple Silicon)
+        "deep_thinking": True,       # reason step by step before answering hard questions
         "assistant_name": DEFAULT_NAME,  # whatever the user calls their assistant
         # talking over the assistant
         "talk_over": True,           # you can interrupt her by talking
@@ -638,6 +641,40 @@ def lookup_first(text: str, settings: Settings) -> tuple[str, str] | None:
     return None
 
 
+# You asked her to think it over: always reason first.
+THINK_ASK = re.compile(
+    r"\b(think (it )?(through|over|carefully|deeply|hard|about (it|this|that))|"
+    r"think step by step|step by step|take your time|reason (it )?out|work it out|"
+    r"figure (it|this) out|think karke|soch\w* (ke|kar|karke|samajh\w*)|dimaag lagao|"
+    r"samjha\w* (ke|kar|karke))\b|सोच|समझा", re.I)
+# Questions where a few seconds of reasoning gives a much better answer.
+HARD_ASK = re.compile(
+    r"\b(why (does|do|is|are|did|would|can't|don't)|how (does|do|would|could) .{3,} work|"
+    r"explain|difference between|compare|comparison|versus|vs\.?|pros and cons|trade-?offs?|"
+    r"should i|which (one )?is better|better option|recommend|advice|plan (a|my|for)|"
+    r"strategy|calculate|solve|equation|probability|percent(age)?|how many|how much (will|would)|"
+    r"puzzle|riddle|logic|prove|proof|algorithm|debug|optimi[sz]e|estimate|what if|"
+    r"kyun|kyon|kaise kaam|kya fark|kaun sa behtar|kya karu|kya karun)\b|"
+    r"\d\s*[-+*/x×÷^]\s*\d|क्यों|कैसे काम|फ़र्क|फर्क", re.I)
+
+
+def needs_thinking(text: str, settings: Settings) -> bool:
+    """Whether to reason before answering: you asked for it, or the question is a hard one."""
+    if not settings["deep_thinking"] or not text.strip():
+        return False
+    word_problem = (len(re.findall(r"\d+", text)) >= 2
+                    and re.search(r"\b(if|when|how|what|which|kitna|kitne|kab)\b", text, re.I))
+    return bool(THINK_ASK.search(text) or HARD_ASK.search(text) or word_problem
+                or len(text.split()) >= 25)  # a long, detailed question deserves thought
+
+
+THINK_SECONDS = 40      # stop reasoning after this long and answer with what it worked out
+THINK_ANSWER_NOTE = (
+    "You have reasoned this through. Now give the answer: lead with the conclusion, then the "
+    "key reason or two. It is spoken aloud, so no lists or markdown; up to about five short "
+    "sentences if the question needs it.")
+
+
 def rewrite_prompt() -> str:
     return REWRITE_PROMPT.format(name=assistant_name())
 
@@ -700,6 +737,8 @@ def system_prompt(settings: Settings | None = None) -> str:
     ]
     if s["personality"]:
         parts.append(PERSONALITY)
+    if expressive.AVAILABLE and s["expressive_voice"]:
+        parts.append(EXPRESSION)
     else:
         parts.append("Be a concise, neutral and helpful assistant.")
     if s["web_search"]:
@@ -735,6 +774,24 @@ PERSONALITY = (
         "remember what the user told you. "
         "Don't end replies with filler like 'let me know what you need', 'how can I help' or "
         "'what about you?' every time; ask a question only when you're genuinely curious."
+)
+
+EXPRESSION = (
+        "YOUR VOICE IS EXPRESSIVE: you can laugh, sigh and show real feelings out loud. Put a "
+        "tag in square brackets exactly where it happens. Sounds: [laugh], [chuckle], [sigh], "
+        "[gasp], [groan]. Moods, at the start of a sentence: [happy], [angry], [sarcastic], "
+        "[surprised], [whispering], [crying], [fear]. Feel things like a person: laugh when "
+        "something is genuinely funny, sigh when tired or mock-exasperated, gasp at surprising "
+        "news, sound happy at good news and sad at bad news. If the user insults you, is rude, "
+        "or keeps pushing after you said no, you may get [angry] and say so plainly, then calm "
+        "down once they're nice again. When you tell a joke, hear something funny, or are asked "
+        "to laugh, you MUST include [laugh] or [chuckle]; never laugh at ordinary requests or "
+        "questions (a request to repeat something gets a playful [sigh] at most). Otherwise "
+        "most sentences need no tag: at most two in a reply. "
+        "Never write *laughs*, (laughs), 'haha' or emojis instead; tags are heard, never shown.\n"
+        "Where tags go (the words are yours, never copy these): '[laugh] <your reaction>', "
+        "'<a sentence> [chuckle] <the rest>', '[sigh] <what you'll do>', '[angry] <how what "
+        "they said made you feel>', '[happy] <Hindi or English sentence>'."
 )
 
 LANGUAGE_RULES = (
@@ -801,7 +858,38 @@ class Speaker:
         self.paused = False     # paused because you may be interrupting
         self.latin_lang = "en-us"  # pronunciation for Latin-script words (follows your language)
         self.pause_started = 0.0
+        self.expressive: expressive.Expressive | None = None
         threading.Thread(target=self._loop, daemon=True).start()
+        self.loading_expressive = False
+        if settings["expressive_voice"]:
+            self.start_expressive()
+
+    def start_expressive(self) -> None:
+        """Load the expressive voice in the background, once (Kokoro speaks meanwhile)."""
+        if expressive.AVAILABLE and self.expressive is None and not self.loading_expressive:
+            self.loading_expressive = True
+            threading.Thread(target=self._load_expressive, daemon=True).start()
+
+    def _reference(self, voice: str) -> np.ndarray:
+        """A 9-second clip of the chosen Kokoro voice, for Chatterbox to copy."""
+        samples, _ = self.kokoro.create(
+            "Hi, I'm happy to chat with you about anything, from food and movies to the "
+            "news. Tell me what's on your mind today, and let's figure it out together.",
+            voice=voice, speed=1.0, lang="en-us")
+        return samples
+
+    def _load_expressive(self) -> None:
+        voice = self.settings["voice"]
+        log("voice", "loading the expressive voice (first run downloads about 2 GB)...")
+        try:
+            e = expressive.Expressive(log)
+            e.load(self._reference(voice), voice)
+            self.expressive = e
+            log("voice", "expressive voice ready: laughs, sighs and moods")
+        except Exception as ex:
+            log("voice", f"expressive voice unavailable, using Kokoro: {ex}")
+        finally:
+            self.loading_expressive = False
 
     @staticmethod
     def _load_kokoro():
@@ -857,8 +945,23 @@ class Speaker:
         self.hub.event("stop", gen=gen)
 
     def _synthesize(self, text: str) -> tuple[np.ndarray, int]:
+        e = self.expressive
+        if e and e.ready and self.settings["expressive_voice"]:
+            try:
+                if e.voice != self.settings["voice"]:
+                    e.set_voice(self._reference(self.settings["voice"]), self.settings["voice"])
+                samples = e.speak(text, self.latin_lang)
+                if samples is not None:
+                    return samples.astype(np.float32), expressive.SAMPLE_RATE
+            except Exception as ex:
+                log("voice", f"expressive voice failed, using Kokoro: {ex}")
+        return self._kokoro(expressive.strip_tags(text))
+
+    def _kokoro(self, text: str) -> tuple[np.ndarray, int]:
         """Speak each run of the sentence with its own language's pronunciation."""
         parts, sr = [], 24000
+        if not text.strip():
+            return np.zeros(0, dtype=np.float32), sr
         if self.settings["indian_pronunciation"]:
             runs = split_by_script(text, self.latin_lang)
         else:  # one pronunciation for the whole sentence
@@ -947,8 +1050,11 @@ def pcm_to_float(pcm: bytes) -> np.ndarray:
 
 
 def clean_for_speech(text: str) -> str:
-    text = re.sub(r"https?://\S+", "", text)
-    text = re.sub(r"[*#`_>|\[\]]", "", text)
+    text = expressive.canonical(re.sub(r"https?://\S+", "", text))
+    tags: list[str] = []
+    text = expressive.TAG.sub(lambda m: tags.append(m.group(0)) or f"\x00{len(tags) - 1}\x00", text)
+    text = re.sub(r"[*#`_>|\[\]]", "", text)  # keep [laugh]-style voice tags, drop the rest
+    text = re.sub(r"\x00(\d+)\x00", lambda m: tags[int(m.group(1))], text)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -1360,7 +1466,7 @@ EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D
 
 
 def tidy_sentence(sentence: str) -> str:
-    sentence = MARKERS.sub("", sentence)
+    sentence = expressive.canonical(MARKERS.sub("", sentence))
     sentence = re.sub(r"\*+|(?<!\w)_+|_+(?!\w)|`+", "", sentence)  # markdown emphasis, read aloud otherwise
     sentence = re.sub(r"[ \t]{2,}", " ", EMOJI.sub("", sentence)).replace(" !", "!").replace(" .", ".")
     return "" if FILLER.match(sentence.strip()) else sentence
@@ -1508,6 +1614,8 @@ class Brain:
 
     def update_settings(self, changes: dict) -> None:
         applied = self.settings.update(changes)
+        if applied.get("expressive_voice"):
+            self.speaker.start_expressive()
         if applied:
             log("settings", ", ".join(f"{k}={v}" for k, v in applied.items()))
         self.profile_event()
@@ -1907,17 +2015,35 @@ class Brain:
                                  f"(In context, the user means: {question})"})
         if (need := lookup_first(question, self.settings)) and not interrupted.is_set():
             messages.append({"role": "system", "content": self.lookup(*need)})
-        for _round in range(4):  # a couple of searches, plus one retry after a repeat
+        think = needs_thinking(question, self.settings)
+        if think:
+            log("think", "reasoning before answering")
+            messages.append({"role": "system", "content": THINK_ANSWER_NOTE})
+        thought_id = f"t{self.turn}"
+        thoughts = ""
+        said_thinking = False
+        for _round in range(5):  # a couple of searches, a retry after a repeat, a cut-off think
             buffer, full, tool_calls = "", "", []
-            retry_lock = False
+            retry_lock = cut_thinking = False
             tools = [t for t in TOOLS if self.settings[TOOL_SETTING[t["function"]["name"]]]]
             stream = self.client.chat(model=self.llm, messages=messages, tools=tools or None,
-                                      stream=True,
-                                      think=False)
+                                      stream=True, think=think)
+            started = time.time()
             for chunk in stream:
                 if interrupted.is_set() or retry_lock:
                     break
                 msg = chunk.message
+                if getattr(msg, "thinking", None):
+                    if not said_thinking and not spoken.strip() and self.settings["search_filler"]:
+                        said_thinking = True
+                        self.speaker.say("Hmm, let me think." if locked not in ("hi", "hinglish")
+                                         else "हम्म, सोचने दो।")
+                    thoughts += msg.thinking
+                    self.hub.event("thought", id=thought_id, text=thoughts.strip(), done=False)
+                    if time.time() - started > THINK_SECONDS:
+                        cut_thinking = True
+                        break
+                    continue
                 if msg.tool_calls:
                     tool_calls.extend(msg.tool_calls)
                 if msg.content:
@@ -1927,17 +2053,23 @@ class Brain:
                     while (m := SENTENCE_END.match(buffer)) and len(m.group(1)) > 1:
                         buffer = buffer[m.end():]
                         sentence = tidy_sentence(m.group(1))
-                        if not sentence.strip() or repeat(sentence):
+                        words = expressive.strip_tags(sentence)  # tags are heard, not shown
+                        if not words.strip() and not expressive.tags_in(sentence):
                             continue
-                        if breaks_language_lock(sentence, locked) and not gave_up:
+                        if words.strip() and repeat(words):
+                            continue
+                        if breaks_language_lock(words, locked) and not gave_up:
                             if not spoken.strip() and not retried:
                                 retry_lock = True  # nothing said yet: regenerate the reply
                                 break
                             if spoken.strip():
                                 continue           # mid-reply: just drop that sentence
                             gave_up = True  # retried and still wrong: answer anyway
+                        if tags := expressive.tags_in(sentence):
+                            log("voice", f"{', '.join(tags)}: {words[:60]!r}")
                         self.speaker.say(sentence)
-                        spoken += sentence + m.group(2)
+                        if words.strip():
+                            spoken += words + m.group(2)
                         self.hub.event("assistant", id=reply_id, text=spoken.strip())
                         self.hub.event("state", state="speaking")
             if interrupted.is_set():
@@ -1951,6 +2083,16 @@ class Brain:
                 self.history.append({"role": "assistant", "content": spoken, "interrupted": True})
                 self.hub.event("assistant", id=reply_id, text=spoken.strip(), interrupted=True)
                 return
+            if thoughts:
+                self.hub.event("thought", id=thought_id, text=thoughts.strip(), done=True)
+            if cut_thinking and not interrupted.is_set():
+                # Thought for too long: answer from the reasoning so far, without more thinking.
+                log("think", f"stopped reasoning after {THINK_SECONDS}s, answering")
+                think = False
+                messages.append({"role": "system", "content": "Your reasoning so far (private, "
+                                 "don't read it out):\n" + thoughts[-6000:] + "\n\n"
+                                 "Stop deliberating and answer now from it."})
+                continue
             if retry_lock:
                 retried = True
                 log("language", f"reply broke the {locked!r} lock, regenerating")
@@ -1959,10 +2101,11 @@ class Brain:
                                                  == "auto" else locked_language_note(locked))})
                 continue
             buffer = tidy_sentence(buffer)
-            if breaks_language_lock(buffer, locked) and spoken.strip() and not gave_up:
-                buffer = ""
-            if buffer.strip() and repeat(buffer):
-                buffer = ""
+            words = expressive.strip_tags(buffer)
+            if breaks_language_lock(words, locked) and spoken.strip() and not gave_up:
+                buffer = words = ""
+            if words.strip() and repeat(words):
+                buffer = words = ""
             if not buffer.strip() and not spoken.strip() and skipped and not tool_calls:
                 if not asked_again:
                     # The whole reply was a repeat: ask once for something new.
@@ -1980,14 +2123,15 @@ class Brain:
                 buffer = skipped[0]  # still a repeat: better one sentence than silence
             if buffer.strip():
                 self.speaker.say(buffer)
-                spoken += buffer
+                spoken += expressive.strip_tags(buffer)
             if spoken.strip():
                 self.hub.event("assistant", id=reply_id, text=spoken.strip())
                 self.hub.event("state", state="speaking")
 
             if not tool_calls:
                 print(f"\033[1;35m{assistant_name()}:\033[0m {spoken.strip()}", flush=True)
-                self.history.append({"role": "assistant", "content": spoken.strip() or full})
+                self.history.append({"role": "assistant",
+                                     "content": spoken.strip() or expressive.strip_tags(full)})
                 return
 
             messages.append({"role": "assistant", "content": full, "tool_calls": tool_calls})

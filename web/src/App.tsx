@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
-import { Globe, Languages, Lock, Mic, MicOff, Plus, SendHorizontal, Square } from "lucide-react"
+import { Brain, ChevronRight, Globe, Languages, Lock, Mic, MicOff, Plus, SendHorizontal, Square } from "lucide-react"
 
 import { AnimatedList } from "@/components/ui/animated-list"
 import { AnimatedShinyText } from "@/components/ui/animated-shiny-text"
@@ -90,7 +90,39 @@ function hostname(href: string) {
   }
 }
 
+/** The assistant's reasoning: live while it thinks, then folded away. */
+function Thought({ text, done }: { text: string; done: boolean }) {
+  const [open, setOpen] = useState(false)
+  const box = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!done && box.current) box.current.scrollTop = box.current.scrollHeight
+  }, [text, done])
+  const show = open || !done
+  return (
+    <div className="rounded-xl border border-violet-500/20 bg-violet-500/5 p-3">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className="flex w-full items-center gap-2 text-left text-xs font-medium text-violet-300"
+      >
+        <Brain className={cn("size-3.5", !done && "animate-pulse")} />
+        {done ? "Thought it through" : "Thinking…"}
+        {done && <ChevronRight className={cn("ml-auto size-3.5 transition-transform", open && "rotate-90")} />}
+      </button>
+      {show && (
+        <div
+          ref={box}
+          className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed text-muted-foreground"
+        >
+          {text}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function Message({ item }: { item: TimelineItem }) {
+  if (item.kind === "thought") return <Thought text={item.text} done={item.done} />
   if (item.kind === "search") {
     return (
       <div className="rounded-xl border border-sky-500/20 bg-sky-500/5 p-3">
