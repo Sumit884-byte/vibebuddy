@@ -98,6 +98,32 @@ final class WebShell: NSObject, ObservableObject, WKUIDelegate, WKNavigationDele
         return nil
     }
 
+    /// The engine wasn't there when the page loaded (it restarted, or is still starting):
+    /// show the waking-up screen and try again, instead of leaving the window blank.
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        retryLoad()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        retryLoad()
+    }
+
+    private var retrying = false
+
+    private func retryLoad() {
+        guard !retrying else { return }
+        retrying = true
+        showLoading()
+        Task {
+            while !(await Engine.answers(url.absoluteString)) {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+            retrying = false
+            showVibeBuddy()
+        }
+    }
+
     /// If the page's process dies (rare), reload instead of showing a blank window.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         showVibeBuddy()

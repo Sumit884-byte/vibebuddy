@@ -35,13 +35,20 @@ final class Engine: ObservableObject {
         guard !running else { return }
         running = true
         Task {
+            var wait: UInt64 = 3
             while true {
                 await boot()
-                guard phase == .ready else { break }
-                await watch()
-                detail = "Restarting VibeBuddy…" // the engine went away: start a fresh one
+                if phase == .ready {
+                    wait = 3
+                    await watch()
+                    detail = "Restarting VibeBuddy…" // the engine went away: start a fresh one
+                    continue
+                }
+                // Never give up for good: the failure page stays up while it retries, and the
+                // window recovers by itself once an engine answers (Ollama started, port freed…).
+                try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
+                wait = min(wait * 2, 30)
             }
-            running = false
         }
     }
 
@@ -50,7 +57,7 @@ final class Engine: ObservableObject {
     /// Returns when the engine has stopped answering for about 15 seconds.
     private func watch() async {
         var misses = 0
-        while misses < 3 {
+        while misses < 6 { // about 30 seconds: a busy engine can be slow to answer for a moment
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             misses = await Self.answers("http://127.0.0.1:\(Self.port)/") ? 0 : misses + 1
         }
@@ -72,6 +79,23 @@ final class Engine: ObservableObject {
                     let c = NSWorkspace.OpenConfiguration(); c.activates = false; return c
                 }()) { _, _ in }
             }
+        }
+
+        // Another engine still holds the port (one that's shutting down, or a stuck one): a new
+        // engine couldn't start there, so wait for it to answer or to go away.
+        var held = 0
+        while Self.portInUse(Self.port) {
+            if await Self.answers("http://127.0.0.1:\(Self.port)/") {
+                phase = .ready
+                return
+            }
+            held += 1
+            detail = "Waiting for the previous VibeBuddy to finish…"
+            if held >= 40 { // 20 seconds
+                phase = .failed("Another program is using port \(Self.port) and isn't answering. Quit any other VibeBuddy (or `uv run vibebuddy.py` in Terminal) and it will start by itself.")
+                return
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
         }
 
         let python = root.appendingPathComponent(".venv/bin/python")
@@ -135,6 +159,24 @@ final class Engine: ObservableObject {
 
     func revealLog() {
         NSWorkspace.shared.activateFileViewerSelecting([logURL])
+    }
+
+    /// Whether something is already listening on the port (so a new engine couldn't bind it).
+    nonisolated static func portInUse(_ port: Int) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(port).bigEndian)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let result = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        return result == 0
     }
 
     nonisolated static func answers(_ url: String) async -> Bool {
