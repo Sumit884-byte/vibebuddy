@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
-import { Brain, ChevronRight, Globe, Languages, Lock, Mic, MicOff, Plus, SendHorizontal, Square } from "lucide-react"
+import { Brain, ChevronRight, Drama, Globe, Languages, Lock, Mic, MicOff, Plus, SendHorizontal, Square, X } from "lucide-react"
 
 import { AnimatedList } from "@/components/ui/animated-list"
 import { AnimatedShinyText } from "@/components/ui/animated-shiny-text"
@@ -121,6 +121,54 @@ function Thought({ text, done }: { text: string; done: boolean }) {
   )
 }
 
+/** **bold** inside a line. */
+function Inline({ text }: { text: string }) {
+  return (
+    <>
+      {text.split(/(\*\*[^*]+\*\*)/g).map((part, i) =>
+        part.startsWith("**") && part.endsWith("**") && part.length > 4
+          ? <strong key={i} className="font-semibold text-foreground">{part.slice(2, -2)}</strong>
+          : part.replace(/\*\*/g, ""),
+      )}
+    </>
+  )
+}
+
+/** An assistant reply: paragraphs, "- " bullet lists and **bold**. */
+function Formatted({ text }: { text: string }) {
+  const blocks: ({ kind: "p"; lines: string[] } | { kind: "ul"; items: string[] })[] = []
+  for (const para of text.split(/\n{2,}/)) {
+    let paragraph: { kind: "p"; lines: string[] } | null = null
+    for (const line of para.split("\n").map((l) => l.trim()).filter(Boolean)) {
+      const bullet = line.match(/^[-*•]\s+(.*)/)
+      const last = blocks[blocks.length - 1]
+      if (bullet) {
+        paragraph = null
+        if (last?.kind === "ul") last.items.push(bullet[1])
+        else blocks.push({ kind: "ul", items: [bullet[1]] })
+      } else if (paragraph) {
+        paragraph.lines.push(line)
+      } else {
+        paragraph = { kind: "p", lines: [line] }
+        blocks.push(paragraph)
+      }
+    }
+  }
+  return (
+    <div className="space-y-2">
+      {blocks.map((b, i) =>
+        b.kind === "ul" ? (
+          <ul key={i} className="ml-4 list-disc space-y-1 marker:text-violet-300/70">
+            {b.items.map((it, j) => <li key={j}><Inline text={it} /></li>)}
+          </ul>
+        ) : (
+          <p key={i}><Inline text={b.lines.join(" ")} /></p>
+        ),
+      )}
+    </div>
+  )
+}
+
 function Message({ item }: { item: TimelineItem }) {
   if (item.kind === "thought") return <Thought text={item.text} done={item.done} />
   if (item.kind === "search") {
@@ -160,7 +208,7 @@ function Message({ item }: { item: TimelineItem }) {
           mine ? "rounded-br-sm bg-primary text-primary-foreground" : "rounded-bl-sm bg-muted",
         )}
       >
-        {item.text}
+        {item.kind === "assistant" ? <Formatted text={item.text} /> : item.text}
         {item.kind === "user" && item.corrected && (
           <span className="ml-1.5 rounded-full bg-primary-foreground/15 px-1.5 py-0.5 text-[10px] font-medium">
             re-checked
@@ -203,6 +251,25 @@ export default function App() {
             <AuroraText colors={AURORA}>VibeBuddy</AuroraText>
           </h1>
           <div className="flex items-center gap-2">
+          {r.role && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge variant="outline" className="gap-1.5 border-pink-400/40 bg-pink-500/10 py-1 pr-1 text-pink-200">
+                  <Drama className="size-3.5" />
+                  Playing {r.role.name}
+                  <button
+                    type="button"
+                    onClick={r.stopRole}
+                    aria-label={`Stop playing ${r.role.name}`}
+                    className="rounded-full p-0.5 hover:bg-pink-400/20"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent>{r.role.character}. Say “be yourself again” or press × to stop.</TooltipContent>
+            </Tooltip>
+          )}
           <Select
             value={String(r.profile.settings.reply_language ?? "auto")}
             onValueChange={(v) => r.setSettings({ reply_language: v })}

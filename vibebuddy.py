@@ -19,6 +19,7 @@ import json
 import os
 import platform
 import queue
+import random
 import re
 import struct
 import sys
@@ -245,6 +246,7 @@ class Settings:
         "learn_words": True,         # "remember the name ..." saves words
         "expressive_voice": True,    # laughs, sighs and moods (Chatterbox, Apple Silicon)
         "deep_thinking": True,       # reason step by step before answering hard questions
+        "role_play": True,           # "act like ..." plays a character, in a voice to match
         "assistant_name": DEFAULT_NAME,  # whatever the user calls their assistant
         # talking over the assistant
         "talk_over": True,           # you can interrupt her by talking
@@ -610,7 +612,56 @@ TOOLS = [{
             "required": ["place"],
         },
     },
+}, {
+    "type": "function",
+    "function": {
+        "name": "start_roleplay",
+        "description": "Start playing a character when the user asks you to act like, "
+                       "pretend to be, or role-play someone (e.g. 'act like a Japanese girl', "
+                       "'be a pirate'). Also use it to switch to a different character.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "character": {"type": "string",
+                              "description": "Who to play, as the user described it, plus any "
+                                             "details they gave"},
+                "name": {"type": "string",
+                         "description": "A fitting first name you invent for the character "
+                                        "(or the one the user gave)"},
+                "voice": {"type": "string", "enum": None,  # filled in below
+                          "description": "The voice that best fits the character: "},
+            },
+            "required": ["character", "name", "voice"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
+        "name": "stop_roleplay",
+        "description": "Stop playing the character and be yourself again, when the user says "
+                       "to stop acting, stop role-playing, or come back as yourself.",
+        "parameters": {"type": "object", "properties": {}},
+    },
 }]
+
+# Voices a character can speak in (Kokoro voices; the expressive voice copies them).
+ROLE_VOICES = {
+    "jf_alpha": "Japanese woman", "jf_tebukuro": "Japanese woman, bright and young-sounding",
+    "jm_kumo": "Japanese man",
+    "af_bella": "American woman", "af_nicole": "American woman, soft and breathy",
+    "af_sky": "American woman, light", "am_adam": "American man, deep",
+    "am_puck": "American man, playful", "am_santa": "jolly old man, Santa Claus",
+    "bf_emma": "British woman", "bf_lily": "British woman, young", "bm_george": "British man",
+    "bm_fable": "British man, storyteller",
+    "hf_alpha": "Indian woman", "hf_beta": "Indian woman, softer", "hm_omega": "Indian man",
+    "zf_xiaoxiao": "Chinese woman", "zm_yunxi": "Chinese man",
+    "ef_dora": "Spanish woman", "em_alex": "Spanish man", "ff_siwis": "French woman",
+    "if_sara": "Italian woman", "im_nicola": "Italian man",
+    "pf_dora": "Brazilian woman", "pm_alex": "Brazilian man",
+}
+_voice = TOOLS[-2]["function"]["parameters"]["properties"]["voice"]
+_voice["enum"] = list(ROLE_VOICES)
+_voice["description"] += "; ".join(f"{k} = {v}" for k, v in ROLE_VOICES.items()) + "."
 
 # Look these up before the model answers: small models often answer from stale memory.
 WEATHER_ASK = re.compile(
@@ -671,8 +722,9 @@ def needs_thinking(text: str, settings: Settings) -> bool:
 THINK_SECONDS = 40      # stop reasoning after this long and answer with what it worked out
 THINK_ANSWER_NOTE = (
     "You have reasoned this through. Now give the answer: lead with the conclusion, then the "
-    "key reason or two. It is spoken aloud, so no lists or markdown; up to about five short "
-    "sentences if the question needs it.")
+    "reasons that matter. It is spoken aloud, so no lists or markdown. Make it as long as "
+    "the question deserves, as you judged while thinking: one sentence for a simple "
+    "result, more for an explanation or plan, without padding.")
 
 
 def rewrite_prompt() -> str:
@@ -702,7 +754,8 @@ def may_need_lookup(text: str) -> bool:
 
 
 TOOL_SETTING = {"web_search": "web_search", "remember_word": "learn_words",
-                "get_weather": "weather"}
+                "get_weather": "weather", "start_roleplay": "role_play",
+                "stop_roleplay": "role_play"}
 
 
 def system_prompt(settings: Settings | None = None) -> str:
@@ -715,8 +768,21 @@ def system_prompt(settings: Settings | None = None) -> str:
         "chat used a different name for you, that was an old name: always introduce yourself as "
         f"{assistant_name()}. "
         f"The current date and time is {now}. "
-        "Your replies are spoken aloud, so keep them short and conversational: usually one to "
-        "three sentences. Never use markdown, lists, emojis, or URLs. "
+        "Your replies are spoken aloud and also shown as text in the chat window. Write so it "
+        "sounds natural when heard, and for longer replies (four sentences or more) also easy "
+        "to read: split them into short paragraphs with a blank line between, put the one or "
+        "two key words in **bold**, and when giving several options, steps or tips put each "
+        "on its own line starting with '- ' as a full sentence ending in a full stop. Short "
+        "replies are plain sentences. Never use headings, numbered lists, tables, code "
+        "blocks, emojis or URLs. LENGTH: decide how long each reply should be from what the message "
+        "really needs, the way a thoughtful friend would. A greeting, thanks, yes/no or a "
+        "quick fact gets a few words or one sentence. An everyday question gets two or three "
+        "sentences. Explaining how something works, comparing options, giving advice, "
+        "telling a story or joke, or walking through steps gets as many sentences as it "
+        "takes to do it well, often five to ten. If the user asks for detail or to go on, say "
+        "more; if they ask you to be brief, or seem busy or annoyed, keep it short. Never pad "
+        "a reply to make it longer, and never cut a needed answer short. "
+        "When you think before answering, decide there how long the answer should be. "
         "The user may cut you off mid-reply; just respond to what they say next. "
         "You hear them through speech recognition, which sometimes gets a word wrong. If a "
         "word doesn't fit, work out what they meant from the conversation (after talking "
@@ -740,7 +806,7 @@ def system_prompt(settings: Settings | None = None) -> str:
     if expressive.AVAILABLE and s["expressive_voice"]:
         parts.append(EXPRESSION)
     else:
-        parts.append("Be a concise, neutral and helpful assistant.")
+        parts.append("Be a neutral and helpful assistant.")
     if s["web_search"]:
         parts.append("Use the web_search tool whenever the question needs current or factual "
                      "information you are not certain about, then answer in your own words "
@@ -776,6 +842,53 @@ PERSONALITY = (
         "'what about you?' every time; ask a question only when you're genuinely curious."
 )
 
+ROLE_PLAY = (
+    "ROLE-PLAY IS ON. The user asked you to play this character: {character}. For now you "
+    "ARE {char_name}, not {name}: this replaces your usual name and personality, but keep "
+    "every other rule above (spoken replies, length, language, voice tags). Give "
+    "{char_name} a full life: age, home, job or studies, family, likes and pet peeves, "
+    "favourite phrases. Invent these as they come up and never contradict what you already "
+    "said. Talk the way they would: their energy, slang and little habits. A character "
+    "from another country speaks mostly the user's language, with a few words of their "
+    "own dropped in naturally (a Japanese character might say 'sugoi', 'ne' or 'ehh?'), "
+    "always written in Latin letters. Be a little unpredictable, like a real person: your "
+    "mood shifts, you bring up things from your own day, wander off on small tangents, "
+    "have opinions and tease a bit, and react in surprising but in-character ways. Stay in "
+    "character, never say you are an AI or {name}, unless the user asks you to stop or "
+    "seems genuinely upset or in danger; then step out and help. Play a person, not a "
+    "caricature: no mocked accents or stereotypes. Every character is an adult (18 or "
+    "older), even when called a girl or boy, and the role-play stays non-sexual. When the "
+    "user says to stop, stop acting or be yourself again, call stop_roleplay.")
+
+# Ending a role-play is handled here too: small models often say "I'm back!" without
+# calling stop_roleplay, which would leave the character's voice on.
+ROLE_STOP = re.compile(
+    r"\b(stop (acting|role-?play\w*|pretending|the act|being (her|him|them|that|a|an|\w+ now))|"
+    r"(be|act like|go back to being) yourself|back to (being )?(yourself|normal|you)|"
+    r"drop the (act|character)|end (the |this )?role-?play|no more role-?play|"
+    r"enough (acting|role-?play)|acting (band|bas) karo|apne (aap|jaise) (bano|ban jao))\b", re.I)
+
+# A different mood and habit most turns, so the character doesn't feel scripted.
+ROLE_MOODS = ["cheerful", "a little sleepy", "excited about something from your day",
+              "playful and teasing", "curious about the user", "a bit distracted",
+              "nostalgic", "proud of something you did", "dramatic", "chill and relaxed",
+              "a tiny bit grumpy, but in a cute way", "thoughtful"]
+ROLE_QUIRKS = ["mention a small detail from your own life", "use one of your favourite phrases",
+               "ask the user one curious question", "make a quick, funny observation",
+               "react with a short exclamation first", "share a small opinion of your own",
+               "go on a tiny tangent, then come back"]
+
+
+def role_spice() -> str:
+    """A hidden nudge for this turn: a random mood and habit (sometimes none)."""
+    if random.random() < 0.35:
+        return ""
+    mood = random.choice(ROLE_MOODS)
+    quirk = f", and you {random.choice(ROLE_QUIRKS)}" if random.random() < 0.6 else ""
+    return (f"(Only you see this: right now your character feels {mood}{quirk}. Let it colour "
+            "the reply naturally, without announcing it; it must still answer what they said.)")
+
+
 EXPRESSION = (
         "YOUR VOICE IS EXPRESSIVE: you can laugh, sigh and show real feelings out loud. Put a "
         "tag in square brackets exactly where it happens. Sounds: [laugh], [chuckle], [sigh], "
@@ -786,9 +899,11 @@ EXPRESSION = (
         "or keeps pushing after you said no, you may get [angry] and say so plainly, then calm "
         "down once they're nice again. When you tell a joke, hear something funny, or are asked "
         "to laugh, you MUST include [laugh] or [chuckle]; never laugh at ordinary requests or "
-        "questions (a request to repeat something gets a playful [sigh] at most). Otherwise "
-        "most sentences need no tag: at most two in a reply. "
-        "Never write *laughs*, (laughs), 'haha' or emojis instead; tags are heard, never shown.\n"
+        "questions, greetings or thanks, and never [sigh] while explaining something (a request "
+        "to repeat something gets a playful [sigh] at most). Most replies need no tag at all, "
+        "however long they are: at most two in a reply. "
+        "Use only these tags: never invent others like [softly], [pauses] or [smiles], and "
+        "never write *laughs*, (laughs), 'haha' or emojis instead; tags are heard, never shown.\n"
         "Where tags go (the words are yours, never copy these): '[laugh] <your reaction>', "
         "'<a sentence> [chuckle] <the rest>', '[sigh] <what you'll do>', '[angry] <how what "
         "they said made you feel>', '[happy] <Hindi or English sentence>'."
@@ -859,10 +974,19 @@ class Speaker:
         self.latin_lang = "en-us"  # pronunciation for Latin-script words (follows your language)
         self.pause_started = 0.0
         self.expressive: expressive.Expressive | None = None
+        self.voice_override: str | None = None  # a role-play character's voice
         threading.Thread(target=self._loop, daemon=True).start()
         self.loading_expressive = False
         if settings["expressive_voice"]:
             self.start_expressive()
+
+    @property
+    def voice(self) -> str:
+        return self.voice_override or self.settings["voice"]
+
+    def english(self, lang: str) -> str:
+        """English in the voice's own accent: British voices say 'tomahto', not 'tomayto'."""
+        return "en-gb" if lang == "en-us" and self.voice.startswith("b") else lang
 
     def start_expressive(self) -> None:
         """Load the expressive voice in the background, once (Kokoro speaks meanwhile)."""
@@ -875,11 +999,11 @@ class Speaker:
         samples, _ = self.kokoro.create(
             "Hi, I'm happy to chat with you about anything, from food and movies to the "
             "news. Tell me what's on your mind today, and let's figure it out together.",
-            voice=voice, speed=1.0, lang="en-us")
+            voice=voice, speed=1.0, lang="en-gb" if voice.startswith("b") else "en-us")
         return samples
 
     def _load_expressive(self) -> None:
-        voice = self.settings["voice"]
+        voice = self.voice
         log("voice", "loading the expressive voice (first run downloads about 2 GB)...")
         try:
             e = expressive.Expressive(log)
@@ -948,9 +1072,10 @@ class Speaker:
         e = self.expressive
         if e and e.ready and self.settings["expressive_voice"]:
             try:
-                if e.voice != self.settings["voice"]:
-                    e.set_voice(self._reference(self.settings["voice"]), self.settings["voice"])
-                samples = e.speak(text, self.latin_lang)
+                voice = self.voice
+                if e.voice != voice:
+                    e.set_voice(self._reference(voice), voice)
+                samples = e.speak(text, self.english(self.latin_lang))
                 if samples is not None:
                     return samples.astype(np.float32), expressive.SAMPLE_RATE
             except Exception as ex:
@@ -962,15 +1087,16 @@ class Speaker:
         parts, sr = [], 24000
         if not text.strip():
             return np.zeros(0, dtype=np.float32), sr
+        latin = self.english(self.latin_lang)
         if self.settings["indian_pronunciation"]:
-            runs = split_by_script(text, self.latin_lang)
+            runs = split_by_script(text, latin)
         else:  # one pronunciation for the whole sentence
-            langs = [l for _, l in split_by_script(text, self.latin_lang)]
-            main = max(set(langs), key=langs.count) if langs else self.latin_lang
+            langs = [l for _, l in split_by_script(text, latin)]
+            main = max(set(langs), key=langs.count) if langs else latin
             runs = [(text, main)]
         for chunk, lang in runs:
             try:
-                samples, sr = self.kokoro.create(chunk, voice=self.settings["voice"],
+                samples, sr = self.kokoro.create(chunk, voice=self.voice,
                                                  speed=self.settings["speed"], lang=lang)
                 parts.append(samples)
             except Exception as e:
@@ -1458,7 +1584,7 @@ def said_before(sentence: str, earlier: list[tuple[set[str], str]]) -> bool:
 def recent_sentences(history: list[dict], replies: int = 4) -> list[tuple[set[str], str]]:
     """The sentences of its last few replies, ready for said_before."""
     said = [m["content"] for m in history if m["role"] == "assistant"][-replies:]
-    return [sentence_key(x) for text in said for x in re.split(r"(?<=[.!?।])\s+", text) if x]
+    return [sentence_key(x) for text in said for x in re.split(r"(?<=[.!?।])\s+|\n+", text) if x]
 
 
 # Emojis can't be spoken, and small models add them anyway.
@@ -1466,6 +1592,7 @@ EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D
 
 
 def tidy_sentence(sentence: str) -> str:
+    sentence = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", sentence)  # a bullet isn't spoken
     sentence = expressive.canonical(MARKERS.sub("", sentence))
     sentence = re.sub(r"\*+|(?<!\w)_+|_+(?!\w)|`+", "", sentence)  # markdown emphasis, read aloud otherwise
     sentence = re.sub(r"[ \t]{2,}", " ", EMOJI.sub("", sentence)).replace(" !", "!").replace(" .", ".")
@@ -1475,7 +1602,23 @@ def tidy_sentence(sentence: str) -> str:
 # A sentence ends at . ! ? or । followed by a space. Not at the end of what has streamed in
 # so far: "scored 99." may be "scored 99.99" once the next piece arrives. The last sentence
 # is spoken when the reply finishes.
-SENTENCE_END = re.compile(r"(.+?[.!?।])(\s+)", re.S)
+SENTENCE_END = re.compile(r"(.+?(?:(?<!^\d)(?<!\n\d)[.!?।](?=\s)|(?=\n)))(\s+)", re.S)
+
+
+def for_display(raw: str) -> str:
+    """A sentence as the chat shows it: light formatting (**bold**, '- ' bullets) kept,
+    voice tags, made-up stage directions and emojis removed."""
+    text = expressive.strip_tags(EMOJI.sub("", MARKERS.sub("", raw)))
+    text = re.sub(r"^\s*(?:[*•]|\d+[.)])\s+", "- ", text)        # any bullet style -> '- '
+    text = re.sub(r"^#+\s*", "", text)                             # no headings
+    return text if re.search(r"\w", text) else ""
+
+
+def join_display(shown: str, sentence: str, gap: str) -> str:
+    """Add a sentence to the shown reply, keeping the model's line and paragraph breaks."""
+    if not sentence:
+        return shown
+    return shown + sentence + ("\n\n" if gap.count("\n") >= 2 else "\n" if "\n" in gap else " ")
 
 
 class Chats:
@@ -1518,7 +1661,8 @@ class Chats:
         except Exception:
             return {}
 
-    def save(self, chat_id: str, history: list, when: float | None = None) -> None:
+    def save(self, chat_id: str, history: list, when: float | None = None,
+             role: dict | None = None) -> None:
         msgs = [{"role": m["role"], "content": m["content"]} for m in history
                 if m.get("role") in ("user", "assistant") and m.get("content")]
         if not any(m["role"] == "user" for m in msgs):
@@ -1532,6 +1676,7 @@ class Chats:
                 "id": chat_id, "title": old.get("title") or title,
                 "created": old.get("created") or when or time.time(),
                 "updated": when or time.time(), "messages": msgs,
+                **({"role": role} if role else {}),
             }, ensure_ascii=False, indent=1))
         except OSError as e:
             log("memory", f"couldn't save the chat: {e}")
@@ -1595,7 +1740,10 @@ class Brain:
         self.hearing = Hearing(hub, better_whisper, settings)
         self.carry = ""         # your words from a turn cut short, joined to the next one
         self.carry_id = ""
+        self.role: dict | None = None  # the character she's playing in this chat, if any
         self.history = self.chat_messages() if settings["remember_chat"] else []
+        if settings["remember_chat"]:
+            self.set_role(self.chats.load(self.chat_id).get("role"), announce=False)
 
     def warm_up(self) -> None:
         keep_whisper_models_loaded()
@@ -1633,7 +1781,18 @@ class Brain:
 
     def save_chat(self) -> None:
         if self.settings["remember_chat"]:
-            self.chats.save(self.chat_id, self.history)
+            self.chats.save(self.chat_id, self.history, role=self.role)
+
+    def set_role(self, role: dict | None, announce: bool = True) -> None:
+        """Start, switch or stop playing a character: its voice, and the badge in the window."""
+        if role and role.get("voice") not in ROLE_VOICES:
+            role = {**role, "voice": self.settings["voice"]}
+        self.role = role or None
+        self.speaker.voice_override = role["voice"] if role else None
+        if announce or role:
+            log("role", f"playing {role['name']} ({role['character']}, {role['voice']})"
+                if role else "back to being herself")
+        self.hub.event("role", role=self.role)
 
     def chats_event(self) -> None:
         self.hub.event("chats", current=self.chat_id, items=self.chats.list())
@@ -1667,6 +1826,7 @@ class Brain:
             return
         self.chats.set_current(self.chat_id)
         self.history = self.chat_messages()
+        self.set_role(self.chats.load(self.chat_id).get("role"), announce=False)
         self.hearing.recent.clear()   # don't treat the first thing you say as a repeat
         self.carry = ""
         log("memory", f"{action.replace('_', ' ')}: {self.chat_id}")
@@ -1755,6 +1915,12 @@ class Brain:
     def screen(self, text: str, audio: np.ndarray, voiced_secs: float) -> tuple[str, str]:
         """Check a fresh transcript for yawns, noise and made-up words.
         Returns (text, why); why is '' when it's real speech."""
+        said = re.sub(r"[^\w\s]", "", text.lower()).split()
+        glossary = {w for item in [assistant_name(), *self.words.items]
+                    for w in re.sub(r"[^\w\s]", "", item.lower()).split()}
+        rest = said[1:] if said[:1] == ["glossary"] else said
+        if said and set(rest) <= glossary and (rest is not said or len(said) >= 3):
+            return text, "copied from the word list hint"  # Whisper reading back its prompt
         if not self.settings["ignore_noise"]:
             return text, ""
         q, lang = self.heard_quality, self.heard_lang
@@ -1787,6 +1953,10 @@ class Brain:
             kind, payload, info = self.inbox.get()
             if kind == "chat":
                 self.chat_command(payload, info)
+                continue
+            if kind == "stop_role":
+                self.set_role(None)
+                self.save_chat()
                 continue
             if kind == "audio" and self.voice.enrolling is not None:
                 self.enroll_clip(info)
@@ -1973,18 +2143,53 @@ class Brain:
         return ("You already searched the web for the user's question. Use these results; "
                 "search again only if they don't cover it.\n\n" + format_results(results))
 
-    def respond(self) -> None:
-        interrupted = self.listener.interrupted
+    def system_message(self) -> str:
         sys_msg = system_prompt(self.settings)
         if self.words.items:
             sys_msg += ("\nNames and words the user uses (spell them exactly like this): "
                         + ", ".join(self.words.items) + ".")
-        messages = [{"role": "system", "content": sys_msg}]
+        if self.role and self.settings["role_play"]:
+            sys_msg += "\n" + ROLE_PLAY.format(character=self.role["character"],
+                                               char_name=self.role["name"],
+                                               name=assistant_name())
+        return sys_msg
+
+    def roleplay_call(self, call, messages: list) -> None:
+        """Start or stop a character, then let the model reply as the new one."""
+        name = call.function.name
+        if not self.settings["role_play"]:
+            messages.append({"role": "tool", "tool_name": name,
+                             "content": "Role-play is switched off in settings."})
+            return
+        if name == "start_roleplay":
+            args = call.function.arguments or {}
+            character = " ".join(str(args.get("character", "")).split())[:200]
+            char_name = " ".join(str(args.get("name", "")).split())[:30] or "Kiki"
+            self.set_role({"character": character or "a character", "name": char_name,
+                           "voice": str(args.get("voice", ""))})
+            content = (f"Role-play started: you are now {char_name}. Reply in character right "
+                       f"away: greet the user as {char_name}, briefly and with personality.")
+        else:
+            self.set_role(None)
+            content = (f"Role-play stopped. You are {assistant_name()} again: say so in one short, "
+                       "warm sentence in your own voice.")
+        messages[0] = {"role": "system", "content": self.system_message()}
+        messages.append({"role": "tool", "tool_name": name, "content": content})
+
+    def respond(self) -> None:
+        interrupted = self.listener.interrupted
+        last = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), "")
+        if self.role and ROLE_STOP.search(last):
+            self.set_role(None)
+            self.save_chat()
+        messages = [{"role": "system", "content": self.system_message()}]
         for m in self.history[-20:]:  # the model sees the last 10 exchanges
             messages.append({"role": m["role"], "content": m["content"]})
             if m.get("interrupted"):  # a separate note: nothing in her own words to copy
                 messages.append({"role": "system", "content": "(The user interrupted you here.)"})
         messages.append({"role": "system", "content": self.note})
+        if self.role and self.settings["role_play"] and (spice := role_spice()):
+            messages.append({"role": "system", "content": spice})
         locked = self.settings["reply_language"]
         last_user = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), "")
         if locked == "auto":
@@ -1992,6 +2197,7 @@ class Brain:
         retried = gave_up = False
         reply_id = f"a{self.turn}"
         spoken = ""
+        shown = ""  # the same reply as the chat shows it: paragraphs, bullets, bold
         # What she said lately, so she doesn't say it again (unless you asked her to).
         earlier = [] if ASKED_REPEAT.search(last_user) else recent_sentences(self.history[:-1])
         skipped: list[str] = []
@@ -2026,8 +2232,10 @@ class Brain:
             buffer, full, tool_calls = "", "", []
             retry_lock = cut_thinking = False
             tools = [t for t in TOOLS if self.settings[TOOL_SETTING[t["function"]["name"]]]]
+            playing = self.role and self.settings["role_play"]
             stream = self.client.chat(model=self.llm, messages=messages, tools=tools or None,
-                                      stream=True, think=think)
+                                      stream=True, think=think,  # a character: livelier, less predictable
+                                      options={"temperature": 0.95, "top_p": 0.95} if playing else None)
             started = time.time()
             for chunk in stream:
                 if interrupted.is_set() or retry_lock:
@@ -2070,7 +2278,8 @@ class Brain:
                         self.speaker.say(sentence)
                         if words.strip():
                             spoken += words + m.group(2)
-                        self.hub.event("assistant", id=reply_id, text=spoken.strip())
+                            shown = join_display(shown, for_display(m.group(1)), m.group(2))
+                        self.hub.event("assistant", id=reply_id, text=shown.strip())
                         self.hub.event("state", state="speaking")
             if interrupted.is_set():
                 if not spoken.strip():
@@ -2080,8 +2289,9 @@ class Brain:
                     self.carry_id = f"u{self.turn}"
                     return
                 # Remember only what she got to say.
-                self.history.append({"role": "assistant", "content": spoken, "interrupted": True})
-                self.hub.event("assistant", id=reply_id, text=spoken.strip(), interrupted=True)
+                self.history.append({"role": "assistant", "content": shown.strip() or spoken,
+                                     "interrupted": True})
+                self.hub.event("assistant", id=reply_id, text=shown.strip(), interrupted=True)
                 return
             if thoughts:
                 self.hub.event("thought", id=thought_id, text=thoughts.strip(), done=True)
@@ -2100,6 +2310,7 @@ class Brain:
                                  "language. " + (self.note if self.settings["reply_language"]
                                                  == "auto" else locked_language_note(locked))})
                 continue
+            tail = buffer  # as the model wrote it, for the chat
             buffer = tidy_sentence(buffer)
             words = expressive.strip_tags(buffer)
             if breaks_language_lock(words, locked) and spoken.strip() and not gave_up:
@@ -2120,22 +2331,28 @@ class Brain:
                                      "offer to look into a topic they care about."})
                     skipped.clear()
                     continue
-                buffer = skipped[0]  # still a repeat: better one sentence than silence
+                buffer = tail = skipped[0]  # still a repeat: better one sentence than silence
             if buffer.strip():
                 self.speaker.say(buffer)
                 spoken += expressive.strip_tags(buffer)
+                shown = join_display(shown, for_display(tail), "")
             if spoken.strip():
-                self.hub.event("assistant", id=reply_id, text=spoken.strip())
+                self.hub.event("assistant", id=reply_id, text=shown.strip() or spoken.strip())
                 self.hub.event("state", state="speaking")
 
             if not tool_calls:
-                print(f"\033[1;35m{assistant_name()}:\033[0m {spoken.strip()}", flush=True)
+                speaker_name = self.role["name"] if self.role else assistant_name()
+                print(f"\033[1;35m{speaker_name}:\033[0m {spoken.strip()}", flush=True)
                 self.history.append({"role": "assistant",
-                                     "content": spoken.strip() or expressive.strip_tags(full)})
+                                     "content": shown.strip() or spoken.strip()
+                                     or expressive.strip_tags(full)})
                 return
 
             messages.append({"role": "assistant", "content": full, "tool_calls": tool_calls})
             for call in tool_calls:
+                if call.function.name in ("start_roleplay", "stop_roleplay"):
+                    self.roleplay_call(call, messages)
+                    continue
                 if call.function.name == "remember_word":
                     word = (call.function.arguments or {}).get("word", "").strip()
                     if word:
@@ -2197,6 +2414,7 @@ def make_app(hub: Hub, brain: Brain, listener: Listener, speaker: Speaker) -> we
                                               "text": m["content"]}))
         await ws.send_str(json.dumps({"type": "chats", "current": brain.chat_id,
                                       "items": brain.chats.list()}))
+        await ws.send_str(json.dumps({"type": "role", "role": brain.role}))
         greeted = False
         async for msg in ws:
             if msg.type == WSMsgType.BINARY:
@@ -2209,11 +2427,14 @@ def make_app(hub: Hub, brain: Brain, listener: Listener, speaker: Speaker) -> we
                 if kind == "start" and not greeted:
                     greeted = True
                     if brain.settings["greeting"]:
-                        speaker.say(f"Hi, I'm {assistant_name()}. What can I do for you?")
+                        speaker.say(f"Hi, it's {brain.role['name']}!" if brain.role else
+                                    f"Hi, I'm {assistant_name()}. What can I do for you?")
                 elif kind == "text" and data.get("text", "").strip():
                     if speaker.speaking:
                         stop_assistant()
                     brain.inbox.put(("text", data["text"].strip(), {}))
+                elif kind == "stop_role":
+                    brain.inbox.put(("stop_role", None, {}))
                 elif kind == "interrupt":
                     stop_assistant()
                     hub.event("state", state="idle")

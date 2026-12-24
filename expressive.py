@@ -40,15 +40,24 @@ ACTIONS = {
     "sigh": r"sigh(?:s|ing)?",
     "gasp": r"gasp(?:s|ing)?",
     "groan": r"groan(?:s|ing)?",
-    "angry": r"angr(?:y|ily)|annoyed|frustrated",
-    "whispering": r"whisper(?:s|ing)?",
-    "happy": r"excited(?:ly)?|happ(?:y|ily)",
-    "sarcastic": r"sarcastic(?:ally)?|rolls eyes",
-    "crying": r"cr(?:y|ies|ying)|sobs?",
+    "angry": r"angr(?:y|ily)|annoyed|frustrated|furious(?:ly)?|irritated",
+    "whispering": r"whisper(?:s|ing|ed)?|in a whisper|softly|soft|gently|quietly|tenderly|"
+                  r"calmly|hushed",
+    "happy": r"excited(?:ly)?|happ(?:y|ily)|cheerful(?:ly)?|joyful(?:ly)?|warmly|brightly|"
+             r"enthusiastic(?:ally)?|playful(?:ly)?",
+    "sarcastic": r"sarcastic(?:ally)?|rolls eyes|dryly|teasing(?:ly)?",
+    "surprised": r"surprised|shocked|amazed|astonished",
+    "fear": r"scared|afraid|nervous(?:ly)?|fearful(?:ly)?",
+    "dramatic": r"dramatic(?:ally)?",
+    "crying": r"cr(?:y|ies|ying)|sobs?|sad(?:ly)?|tearful(?:ly)?",
 }
 ACTION = re.compile(
     r"[*(\[]\s*(" + "|".join(f"(?P<{k.replace(' ', '_')}>{v})" for k, v in ACTIONS.items())
     + r")\s*[*)\]]", re.I)
+
+# '[pauses]', '[in a low voice]', '*leans in*' (one word in asterisks is emphasis: kept).
+STAGE = re.compile(r"\[[A-Za-z][A-Za-z ,'-]{0,30}\]|"
+                   r"(?<!\*)\*[A-Za-z][A-Za-z,'-]* [A-Za-z ,'-]{1,30}\*(?!\*)")  # not **bold**
 
 # How strongly the multilingual model acts out each mood (0.5 is its neutral).
 INTENSITY = {"angry": 1.4, "dramatic": 1.2, "surprised": 1.0, "happy": 0.9, "crying": 0.9,
@@ -70,12 +79,16 @@ def canonical(text: str) -> str:
         name = next(k for k, v in m.groupdict().items() if v)
         return "" if name == "silent" else f"[{name.replace('_', ' ')}]"
     text = ACTION.sub(swap, text)
-    return TAG.sub(lambda m: f"[{m.group(1).lower()}]", text)
+    text = TAG.sub(lambda m: f"[{m.group(1).lower()}]", text)
+    # Any other stage direction the model made up ('[pauses]', '*leans in*') is neither a
+    # voice tag nor meant to be read out: drop it.
+    return STAGE.sub(lambda m: m.group(0) if TAG.fullmatch(m.group(0)) else "", text)
 
 
 def strip_tags(text: str) -> str:
     """What the chat shows and the history keeps: the words without tags."""
-    return re.sub(r"\s{2,}", " ", TAG.sub("", canonical(text))).strip()
+    text = re.sub(r"\s{2,}", " ", TAG.sub("", canonical(text)))
+    return re.sub(r"\s+([,.!?;:])", r"\1", text).strip()
 
 
 def tags_in(text: str) -> list[str]:

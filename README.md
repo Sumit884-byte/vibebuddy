@@ -79,6 +79,7 @@ Every feature has a switch under **Settings → Features**:
 | Live weather | Current weather and a 3-day forecast from Open-Meteo. Set a home city under Settings → You for "what's the weather?" |
 | Expressive voice | Laughs, chuckles, sighs and gasps, and moods (happy, angry, sarcastic, surprised, whispering, sad) in the voice you picked. The assistant decides when: it laughs at jokes, sighs at being asked again, and gets angry if you're rude, then calms down. English uses Chatterbox Turbo's tags, and Hindi and other languages use Chatterbox multilingual's emotion intensity. Apple Silicon Macs only; the first start downloads about 2 GB, and Kokoro speaks until it's ready. Elsewhere, or with the switch off, Kokoro speaks as before |
 | Think deeply | For hard questions (why and how, comparisons, “should I…”, maths and word problems, plans) or when you say “think carefully” or “soch ke batao”, qwen3 reasons step by step before it answers. The reasoning shows live in a folding **Thinking…** card. After 40 seconds it stops and answers with what it has worked out. Simple questions skip this and stay fast |
+| Role-play | Say “act like a Japanese girl”, “be a grumpy pirate” or anything else, and it becomes that character: it invents a name and life story, picks a matching voice (Japanese, British, American, Indian, Spanish, French and more), stays in character, and its mood and habits change a little every turn so it doesn't feel scripted. A badge shows who it's playing; say “be yourself again” or press × to stop. Each chat remembers its character. Characters are always adults and it stays non-sexual |
 | “Let me look that up” | Says something while searching, and “Hmm, let me think” while thinking |
 | Personality | Warm and playful, with opinions and favourites, and consistent about what it said earlier. Off: a neutral assistant |
 | Greeting | Says hi when you press Start |
@@ -98,9 +99,10 @@ Every feature has a switch under **Settings → Features**:
 | Re-check when misheard | Repeat yourself or say “you misheard” / “galat suna”, and it re-listens with Whisper large-v3 |
 | Upgrade hearing automatically | After 3 corrections in one language, it uses large-v3 for that language from then on |
 
-Other settings:
+Other settings and behaviour:
+- **Reply length** is decided by the assistant: a word or two for “thanks”, a sentence for a quick fact, several for an explanation, story or advice, and more when you ask for detail. Say “in one line” or “tell me more” to steer it. When it thinks first, it plans the length as part of its reasoning.
 - **Reply language** (picker in the header): *Auto* matches whatever you speak. *Always English*, *Always Hindi*, *Always Hinglish* and others are hard rules, checked sentence by sentence, and a reply in the wrong language is regenerated.
-- **Settings → Sound**: voice (Indian or American), speaking speed, and how long a pause ends your turn.
+- **Settings → Sound**: voice and accent (Indian, American, British, Japanese, Chinese, Spanish, French, Italian or Brazilian, male or female; British voices use British pronunciation), speaking speed, and how long a pause ends your turn.
 - **Settings → You**: teach your voice (read 3 sentences), your word list, and re-check stats.
 
 ## Your data

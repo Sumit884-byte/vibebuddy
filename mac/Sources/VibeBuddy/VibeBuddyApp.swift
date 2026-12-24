@@ -99,7 +99,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotkey: Hotkey?
     private var watch: AnyCancellable?
 
+    /// Keeps macOS from napping VibeBuddy in the background: it listens all the time, and App Nap
+    /// stretched its timers so much that restarting the engine took minutes. Idle sleep still works.
+    private var noNap: NSObjectProtocol?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        noNap = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "VibeBuddy listens for your voice and keeps its engine running")
         hotkey = Hotkey { [weak self] in self?.shell.toggleMute() }
         watch = engine.$phase.sink { [weak self] phase in
             guard let self else { return }

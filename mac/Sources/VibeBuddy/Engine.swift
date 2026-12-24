@@ -54,12 +54,23 @@ final class Engine: ObservableObject {
 
     private var running = false
 
-    /// Returns when the engine has stopped answering for about 15 seconds.
+    /// Returns when the engine has gone away, so a fresh one can be started.
     private func watch() async {
         var misses = 0
-        while misses < 6 { // about 30 seconds: a busy engine can be slow to answer for a moment
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
+        while true {
+            // Check often once it has missed: that's when every second of waiting shows.
+            try? await Task.sleep(nanoseconds: misses == 0 ? 5_000_000_000 : 2_000_000_000)
+            if let p = process, !p.isRunning { // the engine this app started exited
+                NSLog("VibeBuddy engine: engine exited, restarting")
+                break
+            }
             misses = await Self.answers("http://127.0.0.1:\(Self.port)/") ? 0 : misses + 1
+            // An engine this app didn't start (still shutting down, or from Terminal) gets about
+            // 4 seconds; its own engine gets about 12, since a busy engine can answer slowly.
+            if misses >= (process == nil ? 2 : 6) {
+                NSLog("VibeBuddy engine: engine stopped answering, restarting")
+                break
+            }
         }
         if let p = process, p.isRunning { p.terminate() }
         process = nil
@@ -67,7 +78,9 @@ final class Engine: ObservableObject {
 
     private func boot() async {
         phase = .starting
+        NSLog("VibeBuddy engine: checking port %d", Self.port)
         if await Self.answers("http://127.0.0.1:\(Self.port)/") {
+            NSLog("VibeBuddy engine: reusing the engine already running")
             phase = .ready
             return
         }
@@ -90,6 +103,7 @@ final class Engine: ObservableObject {
                 return
             }
             held += 1
+            if held == 1 { NSLog("VibeBuddy engine: port held by something not answering, waiting") }
             detail = "Waiting for the previous VibeBuddy to finish…"
             if held >= 40 { // 20 seconds
                 phase = .failed("Another program is using port \(Self.port) and isn't answering. Quit any other VibeBuddy (or `uv run vibebuddy.py` in Terminal) and it will start by itself.")
@@ -129,6 +143,7 @@ final class Engine: ObservableObject {
             return
         }
         process = p
+        NSLog("VibeBuddy engine: started engine pid %d", p.processIdentifier)
 
         let deadline = Date().addingTimeInterval(900) // first run downloads models
         while Date() < deadline {
@@ -179,12 +194,22 @@ final class Engine: ObservableObject {
         return result == 0
     }
 
+    /// No cache: the shared session served the engine's page from its cache, so a dead engine
+    /// looked alive for minutes and the window sat on "Waiting for server".
+    nonisolated static let probe: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.urlCache = nil
+        c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        c.timeoutIntervalForRequest = 1.5
+        return URLSession(configuration: c)
+    }()
+
     nonisolated static func answers(_ url: String) async -> Bool {
         guard let u = URL(string: url) else { return false }
-        var req = URLRequest(url: u)
+        var req = URLRequest(url: u, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
         req.timeoutInterval = 1.5
         do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
+            let (_, resp) = try await probe.data(for: req)
             return (resp as? HTTPURLResponse)?.statusCode == 200
         } catch { return false }
     }

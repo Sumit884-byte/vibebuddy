@@ -58,6 +58,7 @@ registerProcessor("mic", Mic)
 
 const MIC_SILENT = "VibeBuddy is only getting silence from your microphone. Open System Settings → Privacy & Security → Microphone, turn on VibeBuddy, then quit and reopen VibeBuddy."
 
+export type Role = { character: string; name: string; voice: string }
 export type ChatSummary = { id: string; title: string; updated: number; count: number }
 
 function rms(analyser: AnalyserNode, data: Float32Array<ArrayBuffer>) {
@@ -86,6 +87,7 @@ export function useBuddy() {
   const [ignored, setIgnored] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   /** Past conversations (newest first) and which one is open. */
+  const [role, setRole] = useState<Role | null>(null)
   const [chats, setChats] = useState<{ current: string; items: ChatSummary[] }>({ current: "", items: [] })
   const ignoredTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
 
@@ -223,6 +225,9 @@ export function useBuddy() {
           case "chats":
             setChats({ current: msg.current, items: msg.items ?? [] })
             break
+          case "role":
+            setRole(msg.role ?? null)
+            break
           case "clear":
             setTimeline([])
             break
@@ -356,6 +361,7 @@ export function useBuddy() {
     setEnroll(null)
     send({ type: "enroll_cancel" })
   }, [send])
+  const stopRole = useCallback(() => send({ type: "stop_role" }), [send])
   const forgetVoice = useCallback(() => send({ type: "forget_voice" }), [send])
   const setWords = useCallback((words: string[]) => send({ type: "words", words }), [send])
   const setSettings = useCallback((values: Settings) => {
@@ -387,7 +393,7 @@ export function useBuddy() {
 
   return {
     name, state, connected, started, muted, query, timeline, error, levels, elsewhere,
-    profile, enroll, ignored, notice, chats,
+    profile, enroll, ignored, notice, chats, role, stopRole,
     start, toggleMute, interrupt, sendText, reclaim,
     newChat, openChat, deleteChat, deleteAllChats,
     startEnroll, cancelEnroll, forgetVoice, setWords, setSettings,

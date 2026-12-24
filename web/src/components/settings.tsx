@@ -5,7 +5,7 @@ import { HearingSection, VoiceSection, WordsSection } from "@/components/persona
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
 import {
   Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger,
@@ -30,6 +30,7 @@ const GROUPS: { title: string; toggles: Toggle[] }[] = [
       { key: "greeting", label: "Greeting", hint: "Say hi when you press Start." },
       { key: "remember_chat", label: "Remember our conversations", hint: "Save every chat on this Mac so you can reopen it from Chats. Off: new chats aren't saved." },
       { key: "expressive_voice", label: "Expressive voice", hint: "Laughs, sighs and moods (happy, angry, whispering…), in English and Hindi, in your chosen voice. Apple Silicon Macs; the first start downloads about 2 GB. Speaking speed applies to the standard voice only." },
+      { key: "role_play", label: "Role-play", hint: "Say “act like a Japanese girl” or “be a pirate” and it becomes that character, with a made-up name and life story, a voice to match, and a mood that changes a little each time. Say “be yourself again” to stop. The character stays with that chat." },
       { key: "deep_thinking", label: "Think deeply", hint: "Reason step by step before answering hard questions (why, how, compare, maths, plans) or when you say “think carefully” / “soch ke batao”. Takes a few seconds longer." },
       { key: "learn_words", label: "Learn words by voice", hint: "“{name}, remember the name …” saves it." },
     ],
@@ -70,12 +71,18 @@ const GROUPS: { title: string; toggles: Toggle[] }[] = [
   },
 ]
 
-const VOICES: [string, string][] = [
-  ["hf_alpha", "Alpha · Indian female"], ["hf_beta", "Beta · Indian female"],
-  ["hm_omega", "Omega · Indian male"], ["hm_psi", "Psi · Indian male"],
-  ["af_heart", "Heart · American female"], ["af_bella", "Bella · American female"],
-  ["am_adam", "Adam · American male"], ["bf_emma", "Emma · British female"],
-  ["bm_george", "George · British male"],
+// Kokoro's voices, by accent. They all speak English (British ones with British
+// pronunciation); each also speaks its own language natively.
+const VOICE_GROUPS: [string, [string, string][]][] = [
+  ["Indian", [["hf_alpha", "Alpha · female"], ["hf_beta", "Beta · female"], ["hm_omega", "Omega · male"], ["hm_psi", "Psi · male"]]],
+  ["American", [["af_heart", "Heart · female"], ["af_bella", "Bella · female"], ["af_nicole", "Nicole · female, soft"], ["af_sky", "Sky · female"], ["am_adam", "Adam · male"], ["am_michael", "Michael · male"], ["am_puck", "Puck · male, playful"]]],
+  ["British", [["bf_emma", "Emma · female"], ["bf_lily", "Lily · female"], ["bf_isabella", "Isabella · female"], ["bm_george", "George · male"], ["bm_fable", "Fable · male, storyteller"], ["bm_lewis", "Lewis · male"]]],
+  ["Japanese", [["jf_alpha", "Alpha · female"], ["jf_tebukuro", "Tebukuro · female, bright"], ["jf_nezumi", "Nezumi · female"], ["jm_kumo", "Kumo · male"]]],
+  ["Chinese", [["zf_xiaoxiao", "Xiaoxiao · female"], ["zf_xiaobei", "Xiaobei · female"], ["zm_yunxi", "Yunxi · male"], ["zm_yunjian", "Yunjian · male"]]],
+  ["Spanish", [["ef_dora", "Dora · female"], ["em_alex", "Alex · male"]]],
+  ["French", [["ff_siwis", "Siwis · female"]]],
+  ["Italian", [["if_sara", "Sara · female"], ["im_nicola", "Nicola · male"]]],
+  ["Brazilian", [["pf_dora", "Dora · female"], ["pm_alex", "Alex · male"]]],
 ]
 
 /** The user picks what their assistant is called; it answers to that name. */
@@ -197,11 +204,18 @@ export function SettingsPanel({ r, prefs, setPrefs }: {
           </TabsContent>
 
           <TabsContent value="sound" className="space-y-5 pt-3">
-            <Row label="Voice" hint="Indian voices sound most natural for Hindi and Hinglish.">
+            <Row label="Voice & accent" hint="Pick an accent: Indian, American, British, Japanese, Chinese, Spanish, French, Italian or Brazilian. Indian voices sound most natural for Hindi and Hinglish.">
               <Select value={String(s.voice ?? "hf_alpha")} onValueChange={(v) => r.setSettings({ voice: v })}>
-                <SelectTrigger size="sm" className="w-48"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  {VOICES.map(([id, name]) => <SelectItem key={id} value={id}>{name}</SelectItem>)}
+                <SelectTrigger size="sm" className="w-56"><SelectValue /></SelectTrigger>
+                <SelectContent className="max-h-80">
+                  {VOICE_GROUPS.map(([accent, voices]) => (
+                    <SelectGroup key={accent}>
+                      <SelectLabel>{accent}</SelectLabel>
+                      {voices.map(([id, name]) => (
+                        <SelectItem key={id} value={id}>{accent} · {name}</SelectItem>
+                      ))}
+                    </SelectGroup>
+                  ))}
                 </SelectContent>
               </Select>
             </Row>
