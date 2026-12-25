@@ -975,6 +975,10 @@ class Speaker:
         self.pause_started = 0.0
         self.expressive: expressive.Expressive | None = None
         self.voice_override: str | None = None  # a role-play character's voice
+        # When each reply sentence plays, so an interruption can tell what you actually heard
+        # (LiveKit's transcript sync / Pipecat's spoken-so-far context, estimated from timing).
+        self.played: list[tuple[object, float, float]] = []  # (tag, start, end)
+        self.heard: dict = {}  # tag -> share of that sentence heard before the last interrupt
         threading.Thread(target=self._loop, daemon=True).start()
         self.loading_expressive = False
         if settings["expressive_voice"]:
@@ -1042,20 +1046,33 @@ class Speaker:
                 return
             self.paused = False
             if self.play_until:
-                self.play_until += time.monotonic() - self.pause_started
+                waited = time.monotonic() - self.pause_started
+                self.play_until += waited
+                # What hadn't finished playing when it paused now plays that much later.
+                self.played = [(tag, start + waited * (end > self.pause_started),
+                                end + waited * (end > self.pause_started))
+                               for tag, start, end in self.played]
         self.hub.event("resume")
 
-    def say(self, text: str) -> None:
+    def say(self, text: str, tag: object = None) -> None:
+        """Queue a sentence. tag marks a reply sentence, to track how much of it was heard."""
         text = clean_for_speech(text)
         if not text:
             return
         with self.lock:
             self.pending += 1
             gen = self.gen
-        self.text_q.put((gen, text))
+        self.text_q.put((gen, text, tag))
 
     def interrupt(self) -> None:
         with self.lock:
+            # You started talking when it paused (or now): sentences that finished before then
+            # were heard, the one playing was heard in part, the rest never.
+            cut = self.pause_started if self.paused else time.monotonic()
+            self.heard = {tag: 1.0 if end <= cut else
+                          max(0.0, (cut - start) / max(end - start, 1e-3))
+                          for tag, start, end in self.played}
+            self.played = []
             self.gen += 1
             self.pending = 0
             self.play_until = 0.0
@@ -1105,7 +1122,7 @@ class Speaker:
 
     def _loop(self) -> None:
         while True:
-            gen, text = self.text_q.get()
+            gen, text, tag = self.text_q.get()
             if gen != self.gen:
                 continue
             samples, sr = self._synthesize(text)
@@ -1116,6 +1133,8 @@ class Speaker:
                 now = self.pause_started if self.paused else time.monotonic()
                 start = max(now, self.play_until)
                 self.play_until = start + len(samples) / sr + 0.25  # + network/scheduling slack
+                if tag is not None:
+                    self.played.append((tag, start, start + len(samples) / sr))
             if len(samples):
                 self.hub.audio(gen, samples)
 
@@ -1581,6 +1600,69 @@ def said_before(sentence: str, earlier: list[tuple[set[str], str]]) -> bool:
     return len(plain.split()) >= 4 and any(plain == p for _, p in earlier)
 
 
+# "Go on" after cutting her off: pick up where she stopped.
+GO_ON = re.compile(
+    r"\b(go on|carry on|continue|keep going|you were saying|as you were saying|finish (it|that|"
+    r"what you were saying)|what were you saying|sorry,? go ahead|go ahead|haan bolo|aage bolo|"
+    r"bolo bolo|aur batao|phir kya hua)\b", re.I)
+
+
+def interruption_kind(missed: str, said: str) -> str:
+    """'stop' (you cut it off to stop it), 'go_on', 'mix' (answer, then bring back what you
+    missed) or '' (nothing was missed)."""
+    words = re.findall(r"[\w']+", said.lower())
+    if words and all(w in STOP_WORDS or w in BACKCHANNEL for w in words) and not GO_ON.search(said):
+        return "stop"
+    if not missed.strip():
+        return ""
+    return "go_on" if GO_ON.search(said) else "mix"
+
+
+FOLLOW_UP = re.compile(r"\b(that|it|this|those|these|them|there|then|why|how come|wo|woh|ye|"
+                       r"yeh|isme|usme|uska|iska)\b", re.I)
+
+
+def follows_on(said: str, history: list[dict]) -> bool:
+    """Is what you said after cutting it off about the same thing (worth picking the old
+    thread back up), rather than a new topic?"""
+    before = " ".join(m.get("content", "") + " " + m.get("missed", "")
+                      for m in history[-2:])
+    if search.terms(said) & search.terms(before):
+        return True
+    return len(said.split()) <= 8 and bool(FOLLOW_UP.search(said))
+
+
+# The reply already picked up the old thread ("as I was saying ...").
+BRIDGED = re.compile(r"as i was saying|what i was saying|i was (going|about) to|"
+                     r"(back|coming back) to (what|my)|where i (was|left off)|"
+                     r"जो मैं कह|मैं कह रह", re.I)
+
+
+def interruption_note(missed: str, said: str) -> str:
+    """What the model is told after you cut it off: like LiveKit and Pipecat, its history
+    holds only what you heard; the part you missed comes back here, to mix into the reply."""
+    missed = missed.strip()
+    if len(missed) > 600:
+        missed = missed[:600].rsplit(" ", 1)[0] + "…"
+    kind = interruption_kind(missed, said)
+    if kind == "stop":
+        return ("(The user cut you off here to stop you. Acknowledge it in a few words; don't "
+                "bring back the rest unless they ask.)")
+    if not kind:
+        return "(The user interrupted you here.)"
+    if kind == "go_on":
+        return (f"You were cut off before saying this part: \"{missed}\" They want you to carry "
+                "on. Start with a short bridge like 'So, as I was saying,' and then continue with "
+                "that part in fresh words, as full sentences. Don't repeat what they already "
+                "heard.")
+    return (f"You were cut off before saying this part: \"{missed}\" Your reply MUST have two "
+            "parts. First, answer what they just said, properly. Then add one or two sentences "
+            "that bring back the most useful point from the part they missed, in fresh words, "
+            "starting with a bridge like 'Oh, and about what I was saying,' or 'Also, I was "
+            "going to mention'. Skip the second part only if they clearly asked to change the "
+            "subject. Never restart the old reply or repeat what they already heard.")
+
+
 def recent_sentences(history: list[dict], replies: int = 4) -> list[tuple[set[str], str]]:
     """The sentences of its last few replies, ready for said_before."""
     said = [m["content"] for m in history if m["role"] == "assistant"][-replies:]
@@ -1741,6 +1823,10 @@ class Brain:
         self.carry = ""         # your words from a turn cut short, joined to the next one
         self.carry_id = ""
         self.role: dict | None = None  # the character she's playing in this chat, if any
+        # The reply being spoken, sentence by sentence: (words, shown text, gap after it).
+        # An interruption splits it into what you heard and what you missed.
+        self.reply_id = ""
+        self.reply_parts: list[tuple[str, str, str]] = []
         self.history = self.chat_messages() if settings["remember_chat"] else []
         if settings["remember_chat"]:
             self.set_role(self.chats.load(self.chat_id).get("role"), announce=False)
@@ -2095,8 +2181,33 @@ class Brain:
         if was_speaking and not self.speaker.busy and self.history \
                 and self.history[-1]["role"] == "assistant" \
                 and not self.history[-1].get("interrupted"):
-            self.history[-1]["interrupted"] = True
-            self.hub.event("interrupted", id=f"a{self.turn}")
+            last = self.history[-1]
+            last["interrupted"] = True
+            heard, missed = self.split_heard()
+            if heard and missed:  # cut it back to what you heard
+                last["content"], last["missed"] = heard, missed
+                self.hub.event("assistant", id=self.reply_id, text=heard, interrupted=True)
+            else:
+                self.hub.event("interrupted", id=f"a{self.turn}")
+
+    def split_heard(self, extra: str = "") -> tuple[str, str]:
+        """Split the reply at the interruption: (what you heard, as shown; what you missed,
+        as plain words). extra = text written but not yet sent to the voice."""
+        heard_text, missed = "", []
+        for i, (words, shown, gap) in enumerate(self.reply_parts):
+            share = self.speaker.heard.get((self.reply_id, i), 0.0)
+            if missed or share < 0.15:          # not reached, or barely started
+                missed.append(words)
+            elif share >= 0.85:                 # heard (near enough) all of it
+                heard_text = join_display(heard_text, shown, gap)
+            else:                               # cut off mid-sentence
+                tokens = shown.split()
+                keep = max(1, round(len(tokens) * share))
+                heard_text = join_display(heard_text, " ".join(tokens[:keep]) + "…", " ")
+                missed.append(words)  # the whole sentence: half of one can't be picked up later
+        if extra.strip():
+            missed.append(extra)
+        return heard_text.strip(), " ".join(w for w in missed if w.strip()).strip()
 
     def _mark_idle(self, turn: int) -> None:
         while self.speaker.speaking and turn == self.turn:
@@ -2154,6 +2265,36 @@ class Brain:
                                                name=assistant_name())
         return sys_msg
 
+    def bring_back(self, said_now: str, missed: str) -> tuple[str, str]:
+        """After answering, pick the old thread back up: up to two of the sentences you never
+        heard that the new answer didn't already cover, said as they were written (they're
+        its own words, so nothing gets made up). Returns (spoken, shown)."""
+        covered = search.terms(said_now)
+        picked: list[str] = []
+        for sentence in re.split(r"(?<=[.!?।])\s+", missed):
+            terms = search.terms(sentence)
+            if len(sentence.split()) < 5 or not terms:
+                continue
+            if len(terms & covered) / len(terms) >= 0.5:
+                continue  # the new answer already said this
+            picked.append(sentence.strip())
+            if len(picked) == 2 or sum(len(p.split()) for p in picked) > 40:
+                break
+        if not picked:
+            return "", ""
+        first = picked[0]
+        if not re.match(r"(I|I'm|I've|DNS|[A-Z]{2,})\b", first):
+            first = first[0].lower() + first[1:]
+        picked[0] = "Oh, and about what I was saying, " + first
+        spoken_parts = []
+        for sentence in picked:
+            self.speaker.say(sentence, tag=(self.reply_id, len(self.reply_parts)))
+            self.reply_parts.append((sentence, sentence, " "))
+            spoken_parts.append(sentence)
+        log("interrupt", f"picked the old thread back up: {' '.join(spoken_parts)[:80]!r}")
+        text = " ".join(spoken_parts)
+        return text, text
+
     def roleplay_call(self, call, messages: list) -> None:
         """Start or stop a character, then let the model reply as the new one."""
         name = call.function.name
@@ -2183,19 +2324,27 @@ class Brain:
             self.set_role(None)
             self.save_chat()
         messages = [{"role": "system", "content": self.system_message()}]
-        for m in self.history[-20:]:  # the model sees the last 10 exchanges
+        recent = self.history[-20:]  # the model sees the last 10 exchanges
+        for i, m in enumerate(recent):
             messages.append({"role": m["role"], "content": m["content"]})
             if m.get("interrupted"):  # a separate note: nothing in her own words to copy
                 messages.append({"role": "system", "content": "(The user interrupted you here.)"})
+        cut_off = (len(recent) >= 2 and recent[-1]["role"] == "user"
+                   and recent[-2].get("interrupted"))
         messages.append({"role": "system", "content": self.note})
         if self.role and self.settings["role_play"] and (spice := role_spice()):
             messages.append({"role": "system", "content": spice})
+        if cut_off:  # last, right before it writes: small models follow the latest note best
+            messages.append({"role": "system", "content": interruption_note(
+                recent[-2].get("missed", ""), recent[-1]["content"])})
         locked = self.settings["reply_language"]
         last_user = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), "")
         if locked == "auto":
             locked = auto_lock(last_user)
         retried = gave_up = False
         reply_id = f"a{self.turn}"
+        self.reply_id, self.reply_parts = reply_id, []
+        reply_gen = self.speaker.gen
         spoken = ""
         shown = ""  # the same reply as the chat shows it: paragraphs, bullets, bold
         # What she said lately, so she doesn't say it again (unless you asked her to).
@@ -2275,23 +2424,30 @@ class Brain:
                             gave_up = True  # retried and still wrong: answer anyway
                         if tags := expressive.tags_in(sentence):
                             log("voice", f"{', '.join(tags)}: {words[:60]!r}")
-                        self.speaker.say(sentence)
+                        self.speaker.say(sentence, tag=(reply_id, len(self.reply_parts)))
+                        self.reply_parts.append((words, for_display(m.group(1)), m.group(2)))
                         if words.strip():
                             spoken += words + m.group(2)
                             shown = join_display(shown, for_display(m.group(1)), m.group(2))
                         self.hub.event("assistant", id=reply_id, text=shown.strip())
                         self.hub.event("state", state="speaking")
             if interrupted.is_set():
-                if not spoken.strip():
+                waited = time.monotonic()  # stop() flags first, then the speaker records the cut
+                while self.speaker.gen == reply_gen and time.monotonic() - waited < 1.0:
+                    time.sleep(0.02)
+                heard, missed = self.split_heard(extra=expressive.strip_tags(tidy_sentence(buffer)))
+                if not spoken.strip() or not heard:
                     # Cut off before saying anything: you were still talking, so keep your
                     # words and join them with what you say next.
                     self.carry = self.history.pop()["content"]
                     self.carry_id = f"u{self.turn}"
+                    if spoken.strip():  # its first words were on screen but never reached you
+                        self.hub.event("retract", id=reply_id)
                     return
-                # Remember only what she got to say.
-                self.history.append({"role": "assistant", "content": shown.strip() or spoken,
-                                     "interrupted": True})
-                self.hub.event("assistant", id=reply_id, text=shown.strip(), interrupted=True)
+                # Remember only what you heard; keep the rest, to weave into the next reply.
+                self.history.append({"role": "assistant", "content": heard,
+                                     "interrupted": True, "missed": missed})
+                self.hub.event("assistant", id=reply_id, text=heard, interrupted=True)
                 return
             if thoughts:
                 self.hub.event("thought", id=thought_id, text=thoughts.strip(), done=True)
@@ -2333,7 +2489,8 @@ class Brain:
                     continue
                 buffer = tail = skipped[0]  # still a repeat: better one sentence than silence
             if buffer.strip():
-                self.speaker.say(buffer)
+                self.speaker.say(buffer, tag=(reply_id, len(self.reply_parts)))
+                self.reply_parts.append((expressive.strip_tags(buffer), for_display(tail), ""))
                 spoken += expressive.strip_tags(buffer)
                 shown = join_display(shown, for_display(tail), "")
             if spoken.strip():
@@ -2341,6 +2498,27 @@ class Brain:
                 self.hub.event("state", state="speaking")
 
             if not tool_calls:
+                if (cut_off and spoken.strip() and not interrupted.is_set()
+                        and interruption_kind(recent[-2].get("missed", ""), last_user) == "mix"
+                        and not BRIDGED.search(full)
+                        and follows_on(last_user, recent[:-1])):
+                    # Small models answer the new question and forget the old thread: add a
+                    # sentence or two of what you missed, as its own short step.
+                    more, more_shown = self.bring_back(spoken, recent[-2]["missed"])
+                    if more:
+                        spoken += " " + more
+                        shown = shown.rstrip() + "\n\n" + more_shown
+                        self.hub.event("assistant", id=reply_id, text=shown.strip())
+                if interrupted.is_set():  # cut off just as it finished writing
+                    waited = time.monotonic()
+                    while self.speaker.gen == reply_gen and time.monotonic() - waited < 1.0:
+                        time.sleep(0.02)
+                    heard, missed = self.split_heard()
+                    if heard:
+                        self.history.append({"role": "assistant", "content": heard,
+                                             "interrupted": True, "missed": missed})
+                        self.hub.event("assistant", id=reply_id, text=heard, interrupted=True)
+                    return
                 speaker_name = self.role["name"] if self.role else assistant_name()
                 print(f"\033[1;35m{speaker_name}:\033[0m {spoken.strip()}", flush=True)
                 self.history.append({"role": "assistant",
