@@ -283,7 +283,7 @@ CLIPS = [
         (21.1, 30.0, "play", None)],
      [(0, "type"), (6.0, "chat")]),
 ]
-INTRO_NARR = "Meet VibeBuddy: a voice buddy that lives on your Mac. It listens, thinks, and talks back, and it all runs locally."
+INTRO_NARR = "Meet VibeBuddy: a voice buddy that lives on your Mac. It listens, thinks, and talks back, and the AI runs right on your Mac."
 OUTRO_NARR = "VibeBuddy. Private, expressive, and yours. It's open source, so grab it on GitHub."
 GAP = 0.35  # breathing room after a narration line
 
