@@ -271,7 +271,8 @@ class Settings:
         # sound
         "voice": "hf_alpha",
         "speed": 1.1,
-        "silence_ms": 700,
+        "silence_ms": 700,            # the fixed pause, when dynamic_turns is off
+        "dynamic_turns": True,        # end your turn when you sound finished, not after a fixed pause
     }
 
     def __init__(self, overrides: dict):
@@ -1320,12 +1321,50 @@ class SileroVAD:
         return self.prob
 
 
+# Dynamic end of turn. Instead of always waiting a fixed pause, the listener transcribes what
+# you said so far as soon as you pause, in the background, and decides from the words:
+# a finished thought ends the turn almost at once; trailing off ("... and", "because") waits.
+TURN_PEEK_MS = 150   # pause this long: transcribe early (the result is reused, not redone)
+TURN_MIN_MS = 300    # a finished thought ends the turn after this much silence
+TURN_MAX_MS = 1600   # the longest it waits when you trail off mid-sentence
+DANGLING = {
+    # English: a sentence can't end on these
+    "and", "or", "but", "so", "because", "cause", "the", "a", "an", "to", "of", "for", "with",
+    "in", "on", "at", "about", "from", "into", "like", "than", "if", "then", "that", "which",
+    "who", "where", "when", "my", "your", "our", "their", "his", "her", "its", "this", "is",
+    "are", "was", "were", "am", "be", "i", "we", "you", "can", "could", "would", "should",
+    "will", "do", "does", "did", "have", "has", "um", "uh", "umm", "uhh", "er", "hmm", "also",
+    "plus", "maybe", "just", "very", "really", "some", "any", "what's", "how's", "whether",
+    # Hindi / Hinglish, in Latin letters and in Devanagari
+    "aur", "ki", "ke", "ka", "ko", "se", "toh", "par", "lekin", "kyunki", "matlab", "jo",
+    "mein", "bhi", "ya", "agar", "jaise", "और", "कि", "के", "का", "को", "से", "तो", "पर",
+    "लेकिन", "क्योंकि", "मतलब", "जो", "में", "भी", "या", "अगर", "जैसे",
+}
+
+
+def sounds_finished(text: str) -> bool | None:
+    """Does this transcript read like a finished thought? None when there's nothing to judge."""
+    text = text.strip()
+    if not text:
+        return None
+    if text.endswith(("...", "…", ",", "-", "—", ":", ";")):
+        return False
+    words = re.sub(r"[^\w\s']", " ", text.lower()).split()
+    if not words:
+        return None
+    return words[-1] not in DANGLING
+
+
 class Listener:
     """Turns the browser's mic stream into utterances, and notices when you talk over the assistant."""
 
     def __init__(self, hub: Hub, speaker: Speaker, inbox: queue.Queue, settings: Settings,
-                 barge_in_ms: int, barge_in_db: float, on_barge_in, judge_barge_in, stop):
+                 barge_in_ms: int, barge_in_db: float, on_barge_in, judge_barge_in, stop,
+                 hear=None):
         self.hub, self.speaker, self.inbox = hub, speaker, inbox
+        self.hear = hear                        # transcribe without side effects (early peeks)
+        self.peeker = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="peek")
+        self.pauses: collections.deque = collections.deque(maxlen=60)  # your mid-sentence pauses, ms
         self.on_barge_in = on_barge_in          # pause the assistant
         self.judge_barge_in = judge_barge_in    # transcribe, then stop or resume her
         self.min_rms = 10 ** (barge_in_db / 20)
@@ -1413,6 +1452,30 @@ class Listener:
             self.you_db += (0.15 if loud > self.you_db else 0.1) * (loud - self.you_db)
         self.you_n += 1
 
+    def pause_limit(self) -> int:
+        """How long a pause means you're done when the words can't tell: a bit longer than
+        you usually pause mid-sentence (learned), 450-1000 ms; 650 ms until it knows you."""
+        if len(self.pauses) < 5:
+            return 650
+        p90 = sorted(self.pauses)[int(0.9 * (len(self.pauses) - 1))]
+        return int(min(max(p90 + 150, 450), 1000))
+
+    def turn_over(self, silent_ms: int, peek) -> tuple[bool, str]:
+        """Has your turn ended? (done, why) for the dynamic end of turn."""
+        if silent_ms >= TURN_MAX_MS:
+            return True, "longest wait"
+        base = self.pause_limit()
+        if peek is not None and peek.done():
+            try:
+                finished = sounds_finished(peek.result()["text"])
+            except Exception:
+                finished = None
+            if finished is True:
+                return silent_ms >= TURN_MIN_MS, "sounded finished"
+            if finished is False:
+                return silent_ms >= max(base * 2, 1200), "trailed off"
+        return silent_ms >= base, f"paused {base} ms"
+
     def _loop(self) -> None:
         window: list[tuple[bytes, bool]] = []  # recent frames: start detection + pre-roll
         speech: list[bytes] | None = None      # frames of the utterance in progress
@@ -1420,6 +1483,7 @@ class Listener:
         voiced = 0                             # speech frames in the utterance
         voiced_frames: list[bytes] = []        # just the speech, for recognising your voice
         silent = 0
+        peek = None                            # early transcript of this pause (a Future)
         for frame in self._frames():
             is_speech = self.vad.is_speech(frame, SAMPLE_RATE)
             if self.silero is not None and self.settings["clean_hearing"]:
@@ -1432,16 +1496,33 @@ class Listener:
                 voiced += is_speech
                 if is_speech:
                     voiced_frames.append(frame)
-                silent = 0 if is_speech else silent + 1
-                if silent >= self.settings["silence_ms"] // FRAME_MS:
+                    if silent * FRAME_MS >= 150:
+                        self.pauses.append(silent * FRAME_MS)  # you paused, then went on
+                    if peek is not None:
+                        peek.cancel()  # kept talking: the early transcript is out of date
+                    silent, peek = 0, None
+                else:
+                    silent += 1
+                silent_ms = silent * FRAME_MS
+                dynamic = self.settings["dynamic_turns"] and not barge and self.hear is not None
+                if dynamic and peek is None and silent_ms >= TURN_PEEK_MS \
+                        and voiced * FRAME_MS >= 150:
+                    peek = self.peeker.submit(self.hear, pcm_to_float(b"".join(speech)))
+                if dynamic:
+                    done, why = self.turn_over(silent_ms, peek)
+                else:
+                    done, why = silent_ms >= self.settings["silence_ms"], "fixed pause"
+                if done:
                     audio = pcm_to_float(b"".join(speech))
                     if DEBUG:
                         log("debug", f"turn ended: {len(audio) / SAMPLE_RATE:.1f}s, "
                             f"voiced {voiced * FRAME_MS / 1000:.1f}s, over assistant={barge}")
+                    log("turn", f"ended after {silent_ms} ms of silence ({why})")
                     info = {"voiced": voiced * FRAME_MS / 1000,
                             "vaudio": pcm_to_float(b"".join(voiced_frames)),
-                            "loud": loudness(voiced_frames), "room": self.room_db}
-                    speech = None
+                            "loud": loudness(voiced_frames), "room": self.room_db,
+                            "heard": peek}  # the early transcript, so it isn't redone
+                    speech, peek = None, None
                     self.capturing = False
                     if barge:
                         self.judge_barge_in(audio, info)
@@ -2083,6 +2164,14 @@ class Brain:
 
     def transcribe(self, audio: np.ndarray, prompt: str | None = None, model: str | None = None,
                    language: str | None = None) -> str:
+        heard = self.hear(audio, prompt, model, language)
+        self.heard_lang, self.heard_quality = heard["lang"], heard["quality"]
+        return heard["text"]
+
+    def hear(self, audio: np.ndarray, prompt: str | None = None, model: str | None = None,
+             language: str | None = None) -> dict:
+        """Transcribe without changing the brain's state, so the listener can also run it
+        early, in the background, while you pause. Returns {"text", "lang", "quality"}."""
         glossary = self.words.whisper_prompt()
         full_prompt = " ".join(p for p in (self.hearing_context(), prompt, glossary) if p) or None
 
@@ -2094,22 +2183,19 @@ class Brain:
             lang = result.get("language") or language or "en"
             if lang == "ur":  # same Hindi-as-Urdu rule as below: Devanagari, not Urdu script
                 result, lang = run("hi"), "hi"
-            self.heard_lang = lang
-            self.heard_quality = self.quality(result)
-            return result["text"].strip()
+            return {"text": result["text"].strip(), "lang": lang, "quality": self.quality(result)}
 
         result = run(self.language)
         lang = result.get("language") or self.language or "en"
-        self.heard_quality = self.quality(result)
+        quality = self.quality(result)
         if lang == "ur":
             # Spoken Hindi/Hinglish often gets detected as Urdu: same speech, other script.
             result, lang = run("hi"), "hi"
         if (lang in self.hearing.upgraded and model is None and self.hearing.ready
                 and self.settings["auto_upgrade"]):
             # The assistant kept mishearing you in this language, so it uses the better model for it.
-            return self.transcribe(audio, prompt=prompt, model=self.hearing.better, language=lang)
-        self.heard_lang = lang
-        return result["text"].strip()
+            return self.hear(audio, prompt=prompt, model=self.hearing.better, language=lang)
+        return {"text": result["text"].strip(), "lang": lang, "quality": quality}
 
     def screen(self, text: str, audio: np.ndarray, voiced_secs: float) -> tuple[str, str]:
         """Check a fresh transcript for yawns, noise and made-up words.
@@ -2179,7 +2265,17 @@ class Brain:
                         + (f", you usually {self.listener.you_db:.0f} dB"
                            if self.listener.you_db is not None else ""))
                 self.hub.event("state", state="transcribing")
-                text = self.transcribe(payload)
+                heard = None
+                if info.get("heard") is not None:  # transcribed early, while you paused
+                    try:
+                        heard = info["heard"].result(timeout=60)
+                    except Exception as e:
+                        log("hearing", f"early transcript failed ({e}); transcribing again")
+                if heard is not None:
+                    self.heard_lang, self.heard_quality = heard["lang"], heard["quality"]
+                    text = heard["text"]
+                else:
+                    text = self.transcribe(payload)
                 if text.lower().strip(" .!?,") in HALLUCINATIONS:
                     self.hub.event("state", state="idle")
                     continue
@@ -2947,7 +3043,7 @@ def main() -> None:
     brain.warm_up()
     listener = Listener(hub, speaker, brain.inbox, settings, args.barge_in_ms,
                         args.barge_in_db, brain.pause_for_barge_in, brain.judge_barge_in,
-                        brain.stop)
+                        brain.stop, hear=brain.hear)
     brain.listener = listener
     meet = make_meeting(brain, speaker)
     threading.Thread(target=brain.run, daemon=True).start()

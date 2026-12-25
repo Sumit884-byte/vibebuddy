@@ -111,6 +111,7 @@ Every feature has a switch under **Settings → Features**:
 | Learn words by voice | “Buddy, remember the name …” (use your assistant's name) saves the word |
 | Interrupt by talking | Talk while it's speaking to cut it off |
 | Smart interruptions | Pauses first, then carries on if it was just “mm-hmm”, “haan”, a cough or noise. Borrowed from LiveKit's false-interruption handling and Pipecat's minimum-words rule |
+| Dynamic listening | No fixed pause before it answers. As soon as you pause, Whisper transcribes what you said so far in the background. If it reads as finished, the turn ends at once; if you trail off ("…and", "because", "matlab"), it waits up to 1.6 s; otherwise it uses a pause learned from how you talk. The early transcript is reused, so it isn't transcribed twice. In tests, the text was ready for the AI 350–470 ms after you stopped talking (900 ms for Hindi), against 1.0–1.1 s with a fixed 700 ms pause, and a 0.7–1 s mid-sentence pause no longer cut you off |
 | Indian pronunciation | Hindi words and Indian names are written in Devanagari, so the voice says them with an Indian accent |
 | Only answer my voice | Once it has learned your voice, it ignores other people, the TV and videos |
 | Keep learning my voice | Updates your voice print slightly each time it clearly hears you |
@@ -126,7 +127,7 @@ Every feature has a switch under **Settings → Features**:
 Other settings and behaviour:
 - **Reply length** is decided by the assistant: a word or two for “thanks”, a sentence for a quick fact, several for an explanation, story or advice, and more when you ask for detail. Say “in one line” or “tell me more” to steer it. When it thinks first, it plans the length as part of its reasoning.
 - **Reply language** (picker in the header): *Auto* matches whatever you speak. *Always English*, *Always Hindi*, *Always Hinglish* and others are hard rules, checked sentence by sentence, and a reply in the wrong language is regenerated.
-- **Settings → Sound**: voice and accent (Indian, American, British, Japanese, Chinese, Spanish, French, Italian or Brazilian, male or female; British voices use British pronunciation), speaking speed, and how long a pause ends your turn.
+- **Settings → Sound**: voice and accent (Indian, American, British, Japanese, Chinese, Spanish, French, Italian or Brazilian, male or female; British voices use British pronunciation), speaking speed, and dynamic listening (or a fixed pause before it answers, if you switch that off).
 - **Settings → You**: teach your voice (read 3 sentences), your word list, and re-check stats.
 
 ### Planned / optional integrations

@@ -233,7 +233,14 @@ export function SettingsPanel({ r, prefs, setPrefs }: {
                 onValueChange={([v]) => r.setSettings({ speed: v })}
               />
             </div>
-            <div className="space-y-3">
+            <div className="flex items-start justify-between gap-4">
+              <div className="space-y-1">
+                <Label>Dynamic listening</Label>
+                <p className="text-xs text-muted-foreground">Answers as soon as you sound finished, and waits when you trail off (“…and”, “because”). Learns how long you pause.</p>
+              </div>
+              <Switch checked={s.dynamic_turns !== false} onCheckedChange={(v) => r.setSettings({ dynamic_turns: v })} />
+            </div>
+            {s.dynamic_turns === false && <div className="space-y-3">
               <div className="flex justify-between text-sm">
                 <Label>Pause before {r.name} answers</Label>
                 <span className="text-muted-foreground">{Number(s.silence_ms ?? 700)} ms</span>
@@ -243,7 +250,7 @@ export function SettingsPanel({ r, prefs, setPrefs }: {
                 onValueChange={([v]) => r.setSettings({ silence_ms: v })}
               />
               <p className="text-xs text-muted-foreground">Raise it if {r.name} cuts you off while you're thinking.</p>
-            </div>
+            </div>}
           </TabsContent>
 
           <TabsContent value="you" className="space-y-6 pt-3">
