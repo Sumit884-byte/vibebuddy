@@ -1689,9 +1689,16 @@ def whisper_transcribe(audio: np.ndarray, model: str, language: str | None,
     if USE_MLX:
         import mlx_whisper
 
-        return on_whisper_thread(mlx_whisper.transcribe, audio, path_or_hf_repo=name,
-                                 language=language, initial_prompt=initial_prompt,
-                                 condition_on_previous_text=False)
+        def run_mlx():
+            _LANG_PROBS[0] = None
+            result = mlx_whisper.transcribe(audio, path_or_hf_repo=name, language=language,
+                                            initial_prompt=initial_prompt,
+                                            condition_on_previous_text=False)
+            if language is None and _LANG_PROBS[0]:
+                result["language_probs"] = dict(_LANG_PROBS[0])
+            return result
+
+        return on_whisper_thread(run_mlx)
 
     def run():
         segments, info = _faster_model(name).transcribe(
@@ -1701,7 +1708,9 @@ def whisper_transcribe(audio: np.ndarray, model: str, language: str | None,
                  "no_speech_prob": sg.no_speech_prob, "compression_ratio": sg.compression_ratio}
                 for sg in segments]
         return {"text": "".join(sg["text"] for sg in segs), "language": info.language,
-                "segments": segs}
+                "segments": segs,
+                "language_probs": dict(info.all_language_probs or []) if language is None
+                else None}
 
     return on_whisper_thread(run)
 
@@ -1717,10 +1726,46 @@ def keep_whisper_models_loaded() -> None:
 
     def get_model(model_path, dtype):
         if (model_path, dtype) not in _WHISPER_CACHE:
-            _WHISPER_CACHE[(model_path, dtype)] = t.load_model(model_path, dtype=dtype)
+            _WHISPER_CACHE[(model_path, dtype)] = keep_language_probs(
+                t.load_model(model_path, dtype=dtype))
         return _WHISPER_CACHE[(model_path, dtype)]
 
     t.ModelHolder.get_model = staticmethod(get_model)
+
+
+INDIC_SECOND = 0.3  # a regional language this close behind Hindi is worth a second reading
+
+# Bengali words as Whisper writes them in Devanagari when it takes Bengali for Hindi, and
+# words only Hindi uses. ("क्या" is left out: Bengali "কেমন" comes out as "क्या मुन".)
+BENGALI_IN_DEVANAGARI = set(
+    "आमि आमी तुमि तुमी आपनि आमार तोमार आमाके आमाके तोमाके आमरा ओरा भालो भालोबाशि खुब "
+    "एकटा एक्टा आक्टा गल्पो गोल्पो बोलो बोलू बलो केमन केमुन केमोन कैमोन क्यमुन क्यामुन "
+    "आछो आछे आछि नाछो कोथाय होबे हबे करबो कोरबो कोरो जाबो खाबो खेते खाबार दाओ नेई नेइ "
+    "किछु केनो कखन कोखोन एखन एखोन आजके बाशी बासी शुनो शोनो आबहावा आबो मुन".split())
+HINDI_ONLY = set("है हैं हूँ हूं मैं मुझे मेरा मेरी मेरे तुम्हारा आप नहीं कैसे कैसा कैसी करता "
+                 "करती करते रहा रही रहे था थी थे सुनाओ बताओ चाहिए".split())
+
+
+def sounds_bengali(text: str) -> bool:
+    """Is this 'Hindi' transcript really Bengali, written in Devanagari?"""
+    words = re.findall(r"[\u0900-\u097F]+", text)
+    bn = sum(w in BENGALI_IN_DEVANAGARI for w in words)
+    return bn >= 1 and bn > sum(w in HINDI_ONLY for w in words)
+_LANG_PROBS: list = [None]  # the last detection's {language: probability} (MLX)
+
+
+def keep_language_probs(model):
+    """mlx-whisper detects the language and then throws the probabilities away; keep them,
+    so a close second guess (Bengali behind Hindi, say) can be tried too, at no extra cost."""
+    detect = model.detect_language
+
+    def detect_and_keep(mel, *args, **kwargs):
+        tokens, probs = detect(mel, *args, **kwargs)
+        _LANG_PROBS[0] = probs if isinstance(probs, dict) else (probs[0] if probs else None)
+        return tokens, probs
+
+    model.detect_language = detect_and_keep
+    return model
 
 
 def preload_whisper(model_path: str) -> None:
@@ -1739,7 +1784,7 @@ def preload_whisper(model_path: str) -> None:
 
     def load():
         if key not in _WHISPER_CACHE:
-            _WHISPER_CACHE[key] = t.load_model(model_path, dtype=mx.float16)
+            _WHISPER_CACHE[key] = keep_language_probs(t.load_model(model_path, dtype=mx.float16))
 
     on_whisper_thread(load)
 
@@ -2266,13 +2311,18 @@ class Brain:
         return {"logprob": avg("avg_logprob"), "no_speech": avg("no_speech_prob"),
                 "ratio": max(s.get("compression_ratio", 1) for s in segs)}
 
-    def indic_alternatives(self) -> list[str]:
-        """Indian languages other than Hindi you use: the locked reply language, and any
-        you've spoken clearly at least twice."""
+    def indic_alternatives(self, probs: dict | None = None) -> list[str]:
+        """Indian languages other than Hindi worth trying: the locked reply language, any
+        you've spoken clearly at least twice, and a close second in Whisper's own guess
+        (so the first Bengali sentence you ever say isn't taken for Hindi)."""
         locked = self.settings["reply_language"]
         alts = [locked] if locked in REGIONAL_LANGS else []
         alts += [l for l, n in sorted(self.lang_counts.items(), key=lambda x: -x[1])
                  if n >= 2 and l in REGIONAL_LANGS and l not in alts]
+        if probs:
+            top = max(probs.get("hi", 0), probs.get("ur", 0))
+            alts += [l for l, p in sorted(probs.items(), key=lambda x: -x[1])
+                     if l in REGIONAL_LANGS and l not in alts and p >= INDIC_SECOND * top][:1]
         return alts[:2]
 
     def known_languages(self) -> set[str]:
@@ -2306,19 +2356,25 @@ class Brain:
 
         result = run(self.language)
         lang = result.get("language") or self.language or "en"
-        quality = self.quality(result)
-        if lang in ("hi", "ur") and self.language is None:
-            # Whisper often takes Bengali, Punjabi, Gujarati or Marathi for Hindi. If you use
-            # one of those (locked, or spoken lately), try it too and keep the surer reading.
-            for alt in self.indic_alternatives():
-                other = run(alt)
-                oq = self.quality(other)
-                if oq.get("logprob", -9) > quality.get("logprob", -9) + 0.05:
-                    result, lang, quality = other, alt, oq
-                    break
+        probs = result.get("language_probs")
         if lang == "ur":
             # Spoken Hindi/Hinglish often gets detected as Urdu: same speech, other script.
             result, lang = run("hi"), "hi"
+        quality = self.quality(result)
+        if lang == "hi" and self.language is None:
+            # Whisper often takes Bengali, Punjabi, Gujarati or Marathi for Hindi, and its
+            # confidence can't tell them apart (the right reading often scores a bit lower).
+            # Bengali gives itself away in the words: Whisper writes "आमी भालो आछि" in
+            # Devanagari. Then, or if you use the language, a close score is enough.
+            bengali = sounds_bengali(result["text"])
+            alts = (["bn"] if bengali else []) + self.indic_alternatives(probs)
+            for alt in dict.fromkeys(alts):
+                close = (alt == "bn" and bengali) or alt in self.indic_alternatives()
+                other = run(alt)
+                oq = self.quality(other)
+                if oq.get("logprob", -9) > quality.get("logprob", -9) + (-0.15 if close else 0.05):
+                    result, lang, quality = other, alt, oq
+                    break
         if (lang in self.hearing.upgraded and model is None and self.hearing.ready
                 and self.settings["auto_upgrade"]):
             # The assistant kept mishearing you in this language, so it uses the better model for it.
