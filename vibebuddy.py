@@ -34,6 +34,7 @@ import numpy as np
 
 import expressive
 import mathcode
+import meeting
 import search
 import webrtcvad
 from aiohttp import WSMsgType, web
@@ -250,6 +251,7 @@ class Settings:
         "role_play": True,           # "act like ..." plays a character, in a voice to match
         "math_code": True,           # write and run a little Python to get maths exactly right
         "assistant_name": DEFAULT_NAME,  # whatever the user calls their assistant
+        "meeting_mode": False,       # sit in Google Meet calls through the browser extension
         # talking over the assistant
         "talk_over": True,           # you can interrupt her by talking
         "smart_interrupt": True,     # pause first, resume if it was just "mm-hmm" or noise
@@ -1915,6 +1917,24 @@ class Brain:
     def chats_event(self) -> None:
         self.hub.event("chats", current=self.chat_id, items=self.chats.list())
 
+    def save_meeting(self, heading: str, notes: str, title: str, lines: list) -> None:
+        """A meeting's notes become a chat you can open and ask about; the notes and the full
+        transcript are also saved as a Markdown file in profile/meetings."""
+        chat_id = self.chats.new()
+        folder = PROFILE_DIR / "meetings"
+        folder.mkdir(parents=True, exist_ok=True)
+        transcript = "\n".join(f"[{int(l.at // 60):02d}:{int(l.at % 60):02d}] {l.who}: {l.text}"
+                               for l in lines)
+        path = folder / f"{chat_id}.md"
+        path.write_text(f"# {heading}\n\n{notes}\n\n## Transcript\n\n{transcript}\n")
+        self.chats.save(chat_id, [
+            {"role": "user", "content": heading},
+            {"role": "assistant", "content": f"{notes}\n\n(The full transcript is in "
+                                             f"profile/meetings/{path.name}.)"},
+        ])
+        log("meeting", f"notes saved as a chat and in {path}")
+        self.chats_event()
+
     def show_chat(self) -> None:
         """Clear the window's conversation and show this chat's messages."""
         self.hub.event("clear")
@@ -2635,8 +2655,105 @@ class Brain:
 
 # --------------------------------------------------------------------- server
 
-def make_app(hub: Hub, brain: Brain, listener: Listener, speaker: Speaker) -> web.Application:
+def make_meeting(brain: Brain, speaker: Speaker) -> meeting.Meeting:
+    """Meeting mode, built from the engine's own hearing, voice and model."""
+    settings = brain.settings
+
+    def transcribe(audio: np.ndarray, name: str) -> tuple[str, dict, str]:
+        # A plain sentence, not "Glossary: Buddy.": a prompt that ends in the name makes
+        # Whisper drop the name from "Buddy, what did we decide?", as if already said.
+        learned = ", ".join(brain.words.items[-40:])
+        prompt = (f"Names and words: {learned}. " if learned else "") + \
+            f"A meeting with {name}, an AI assistant."
+        result = whisper_transcribe(audio, brain.whisper, brain.language, prompt)
+        lang = result.get("language") or brain.language or "en"
+        if lang == "ur":  # spoken Hindi detected as Urdu: same words, Devanagari script
+            result, lang = whisper_transcribe(audio, brain.whisper, "hi", prompt), "hi"
+        return result["text"], Brain.quality(result), lang
+
+    def noise(text: str, quality: dict, lang: str, voiced: float) -> str:
+        if not settings["ignore_noise"]:
+            return ""
+        if text.lower().strip(" .!?,") in HALLUCINATIONS:
+            return "a Whisper hallucination"
+        return heard_noise(text, quality, lang, brain.known_languages(), voiced)
+
+    def llm(messages: list, max_tokens: int) -> str:
+        r = brain.client.chat(model=brain.llm, messages=messages, think=False,
+                              options={"num_predict": max_tokens, "temperature": 0.3})
+        return r["message"]["content"]
+
+    def silero():
+        if not settings["clean_hearing"]:
+            return None
+        try:
+            return SileroVAD(ensure_model(SILERO_MODEL, SILERO_URL))
+        except Exception:
+            return None
+
+    return meeting.Meeting(
+        name=assistant_name, name_words=lambda: ASSISTANT["words"], transcribe=transcribe,
+        noise=noise, llm=llm, save=brain.save_meeting, log=log, silero_factory=silero,
+        synthesize=lambda text: speaker._kokoro(clean_for_speech(expressive.strip_tags(text))))
+
+
+def make_app(hub: Hub, brain: Brain, listener: Listener, speaker: Speaker,
+             meet: meeting.Meeting | None = None) -> web.Application:
     stop_assistant = brain.stop
+    meet_ws: dict = {"ws": None}
+
+    async def meet_handler(request: web.Request):
+        """The Google Meet extension: the call's audio in, the assistant's voice out."""
+        ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
+        await ws.prepare(request)
+        if meet is None or not brain.settings["meeting_mode"]:
+            await ws.send_str(json.dumps({"type": "off"}))
+            await ws.close(code=4003, message=b"meeting mode is off")
+            return ws
+        old = meet_ws["ws"]
+        if old is not None and not old.closed:
+            await old.close(code=4001, message=b"joined from another tab")
+        meet_ws["ws"] = ws
+        loop = asyncio.get_running_loop()
+
+        def send(make):
+            if not ws.closed:
+                asyncio.run_coroutine_threadsafe(make(), loop)
+
+        meet.send_audio = lambda samples, sr: send(lambda: ws.send_bytes(
+            struct.pack("<I", sr) + samples.astype(np.float32).tobytes()))
+        meet.send_event = lambda type_, **data: send(lambda: ws.send_str(
+            json.dumps({"type": type_, **data})))
+        await ws.send_str(json.dumps({"type": "ready", "name": assistant_name()}))
+
+        def end():
+            if meet.active:
+                meet.finish()
+                hub.event("meeting", active=False, title="")
+
+        async for msg in ws:
+            if not brain.settings["meeting_mode"]:
+                end()  # switched off mid-call: write the notes and hang up
+                await ws.send_str(json.dumps({"type": "off"}))
+                await ws.close(code=4003, message=b"meeting mode is off")
+                break
+            if msg.type == WSMsgType.BINARY and len(msg.data) > 1:
+                meet.feed(msg.data[0], msg.data[1:])
+            elif msg.type == WSMsgType.TEXT:
+                data = json.loads(msg.data)
+                kind = data.get("type")
+                if kind == "hello":
+                    end()
+                    meet.start(str(data.get("title", "")))
+                    hub.event("meeting", active=True, title=meet.title)
+                elif kind == "status":
+                    meet.status(joined=data.get("joined"), mic_on=data.get("mic"))
+                elif kind == "end":
+                    end()
+        if meet_ws["ws"] is ws:
+            meet_ws["ws"] = None
+            end()
+        return ws
 
     async def ws_handler(request: web.Request):
         ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
@@ -2656,6 +2773,8 @@ def make_app(hub: Hub, brain: Brain, listener: Listener, speaker: Speaker) -> we
         await ws.send_str(json.dumps({"type": "chats", "current": brain.chat_id,
                                       "items": brain.chats.list()}))
         await ws.send_str(json.dumps({"type": "role", "role": brain.role}))
+        if meet is not None and meet.active:
+            await ws.send_str(json.dumps({"type": "meeting", "active": True, "title": meet.title}))
         greeted = False
         async for msg in ws:
             if msg.type == WSMsgType.BINARY:
@@ -2712,6 +2831,7 @@ def make_app(hub: Hub, brain: Brain, listener: Listener, speaker: Speaker) -> we
 
     app = web.Application()
     app.router.add_get("/ws", ws_handler)
+    app.router.add_get("/meet", meet_handler)
     if WEB_DIST.exists():
         app.router.add_get("/", index)
         app.router.add_static("/", WEB_DIST)
@@ -2765,11 +2885,12 @@ def main() -> None:
                         args.barge_in_db, brain.pause_for_barge_in, brain.judge_barge_in,
                         brain.stop)
     brain.listener = listener
+    meet = make_meeting(brain, speaker)
     threading.Thread(target=brain.run, daemon=True).start()
 
     async def serve():
         hub.loop = asyncio.get_running_loop()
-        runner = web.AppRunner(make_app(hub, brain, listener, speaker))
+        runner = web.AppRunner(make_app(hub, brain, listener, speaker, meet))
         await runner.setup()
         await web.TCPSite(runner, "127.0.0.1", args.port).start()
         url = f"http://localhost:{args.port}"

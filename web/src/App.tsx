@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
-import { Brain, Calculator, ChevronRight, Drama, Globe, Languages, Lock, Mic, MicOff, Plus, SendHorizontal, Square, X } from "lucide-react"
+import { Brain, Calculator, ChevronRight, Drama, Globe, Languages, Lock, Mic, MicOff, Plus, SendHorizontal, Square, Video, X } from "lucide-react"
 
 import { AnimatedList } from "@/components/ui/animated-list"
 import { AnimatedShinyText } from "@/components/ui/animated-shiny-text"
@@ -265,6 +265,20 @@ export default function App() {
             <AuroraText colors={AURORA}>VibeBuddy</AuroraText>
           </h1>
           <div className="flex items-center gap-2">
+          {r.meeting && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge variant="outline" className="gap-1.5 border-sky-400/40 bg-sky-500/10 py-1 text-sky-200">
+                  <Video className="size-3.5" />
+                  In a meeting
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent>
+                {r.name} is listening to “{r.meeting}” and taking notes. Say “{r.name}” in the call to ask it
+                something. The notes show up in Chats when the call ends.
+              </TooltipContent>
+            </Tooltip>
+          )}
           {r.role && (
             <Tooltip>
               <TooltipTrigger asChild>

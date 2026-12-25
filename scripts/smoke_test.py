@@ -43,6 +43,22 @@ assert v.assistant_name() == "Nova" and v.is_real_interruption("Nova", 0.3)
 assert v.tidy_sentence("Hi 😏 *there*.") == "Hi there."
 print("settings ok")
 
+# Meeting mode: it answers only when its name is said, and cuts audio at pauses.
+import meeting
+said = []
+m = meeting.Meeting(name=lambda: "Nova", name_words=lambda: {"nova"},
+                    transcribe=lambda audio, name: ("", {}, "en"), noise=lambda *a: "",
+                    synthesize=lambda text: (said.append(text) or np.zeros(0, np.float32), 24000),
+                    llm=lambda msgs, n: "", save=lambda *a: None, log=lambda *a: None)
+m.start("Standup")
+assert m._question(meeting.OTHERS, "Nova, what did we decide?") == "Nova, what did we decide?"
+assert m._question(meeting.OTHERS, "We decided on Friday.") == ""
+assert m._question(meeting.ME, "Novaa?") == "" and said == ["Yes?"]  # name alone: listening
+assert m._question(meeting.ME, "Who owns the release notes?")       # ...so this is the question
+seg = meeting.Segmenter()
+noise = (np.random.default_rng(0).normal(0, 3000, 16000)).astype(np.int16)
+print("meeting ok:", len(seg.feed(noise.tobytes() + bytes(32000))), "segments from noise")
+
 # The launcher knows where to put things.
 print("logs:", app.LOG_DIR, "| app window browser:", app.find_app_browser())
 assert (ROOT / "web" / "dist" / "index.html").exists(), "build the web UI first (cd web && npm run build)"

@@ -90,6 +90,7 @@ export function useBuddy() {
   const [notice, setNotice] = useState<string | null>(null)
   /** Past conversations (newest first) and which one is open. */
   const [role, setRole] = useState<Role | null>(null)
+  const [meeting, setMeeting] = useState<string | null>(null)
   const [chats, setChats] = useState<{ current: string; items: ChatSummary[] }>({ current: "", items: [] })
   const ignoredTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
 
@@ -229,6 +230,9 @@ export function useBuddy() {
             break
           case "role":
             setRole(msg.role ?? null)
+            break
+          case "meeting":
+            setMeeting(msg.active ? (msg.title || "Google Meet") : null)
             break
           case "clear":
             setTimeline([])
@@ -398,7 +402,7 @@ export function useBuddy() {
 
   return {
     name, state, connected, started, muted, query, timeline, error, levels, elsewhere,
-    profile, enroll, ignored, notice, chats, role, stopRole,
+    profile, enroll, ignored, notice, chats, role, stopRole, meeting,
     start, toggleMute, interrupt, sendText, reclaim,
     newChat, openChat, deleteChat, deleteAllChats,
     startEnroll, cancelEnroll, forgetVoice, setWords, setSettings,

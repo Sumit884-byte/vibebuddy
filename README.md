@@ -82,6 +82,7 @@ Every feature has a switch under **Settings → Features**:
 | Math with code | For sums, percentages, tips and bill splits, interest, unit conversions, dates and ages, or statistics, it writes a few lines of Python, runs them and tells you the answer, so the numbers are exact. A card in the chat shows the code and its result. The code only gets maths modules (math, statistics, fractions, decimal, datetime…), is checked before it runs, and runs in a separate Python process with a time limit and no file access (see `mathcode.py`) |
 | Role-play | Say “act like a Japanese girl”, “be a grumpy pirate” or anything else, and it becomes that character: it invents a name and life story, picks a matching voice (Japanese, British, American, Indian, Spanish, French and more), stays in character, and its mood and habits change a little every turn so it doesn't feel scripted. A badge shows who it's playing; say “be yourself again” or press × to stop. Each chat remembers its character. Characters are always adults and it stays non-sexual |
 | “Let me look that up” | Says something while searching, and “Hmm, let me think” while thinking |
+| Google Meet | Turn it on in Settings and install the browser extension in [`extension/`](extension/README.md), and it sits in your Google Meet calls: it says hello so everyone knows an AI is listening, keeps a live transcript, answers out loud when someone says its name (“Buddy, what did we decide about the launch?”), and when the call ends saves notes with a summary, decisions and action items as a chat you can open and ask about. Off by default |
 | Personality | Warm and playful, with opinions and favourites, and consistent about what it said earlier. Off: a neutral assistant |
 | Greeting | Says hi when you press Start |
 | Your assistant's name | Call it anything (**Settings → Features**, top). It answers to that name, introduces itself with it, and saying the name while it talks stops it. New installs start as “Buddy” |
@@ -112,6 +113,7 @@ Everything personal is kept in `profile/`, which git ignores:
 - `voice.npy`: your voice print.
 - `words.json`: your names and words.
 - `settings.json`: your switches.
+- `meetings/`: notes and the full transcript of each Google Meet call, as Markdown.
 - `corrections/`: each misheard clip as a `.wav`, plus `log.jsonl` with the fast and accurate transcripts. You can use these later to fine-tune Whisper on your voice.
 
 ## Developing the UI
