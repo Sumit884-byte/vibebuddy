@@ -115,6 +115,10 @@ def repeating(text: str) -> bool:
     return False
 
 
+def norm_words(text: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]", "", text.lower()).split())
+
+
 def heard_noise(text: str, q: dict, lang: str, known: set[str], voiced_secs: float) -> str:
     """Why a transcript is probably a yawn, sigh or noise rather than words ('' = it's speech).
 
@@ -137,7 +141,12 @@ def heard_noise(text: str, q: dict, lang: str, known: set[str], voiced_secs: flo
         return "repeating itself"
     if lang not in known:
         words = len(text.split())
-        if logprob < -0.45 or words <= 6 or voiced_secs < 2.0:
+        if lang in REPLY_LANGUAGES:
+            # A language the app offers (Spanish, Bengali…): a clear sentence is real speech,
+            # even the first time you use it. Only short or unsure ones are suspect.
+            if logprob < -0.45 or words <= 2:
+                return f"unexpected language {lang!r} ({logprob:.2f}, {words} words)"
+        elif logprob < -0.45 or words <= 6 or voiced_secs < 2.0:
             return f"unexpected language {lang!r} ({logprob:.2f}, {words} words)"
     return ""
 
@@ -223,7 +232,7 @@ def language_note(text: str, heard_lang: str | None) -> str:
 
 
 def _language_note(text: str, heard_lang: str | None) -> str:
-    if re.search(r"[\u0900-\u097F]", text) or heard_lang == "hi":
+    if indian_script(text) == "hi" or heard_lang == "hi":
         return ("The user is speaking Hindi or Hinglish. Reply the same way, mirroring their "
                 "mix: Hindi words in Devanagari, English words like movie, plan, help in Latin "
                 "letters.")
@@ -234,7 +243,7 @@ def _language_note(text: str, heard_lang: str | None) -> str:
     if heard_lang and heard_lang != "en":
         name = language_name(heard_lang)
         return f"The user is speaking {name}. Reply only in {name}, in its native script."
-    if heard_lang == "en" or re.fullmatch(r"[\x00-\x7F]*", text):
+    if heard_lang == "en" or not indian_script(text):
         return ("The user is speaking English. Reply in English; write only Indian names "
                 "(people, places, foods) in Devanagari.")
     return "Reply in the same language as the user's last message, in its native script."
@@ -820,6 +829,11 @@ def plausible_cleanup(raw: str, out: str) -> bool:
     return same >= min(len(set(a)), len(set(b))) * 0.5
 
 
+# "Remember the name Sumitra", "yaad rakhna": a request to learn a word or name.
+REMEMBER_ASK = re.compile(r"\b(remember|memori[sz]e|learn|save) (the |my |this |that )?"
+                          r"(name|word|spelling|term)|\byaad rakh|याद रख", re.I)
+
+
 # Words that hint a message may need a live lookup. Then it's worth rewriting it with the
 # conversation first ("which is trending today?" -> "trending GitHub repositories today").
 LOOKUP_HINT = re.compile(r"\btrend\w*|\bpopular\b|\bviral\b", re.I)
@@ -900,6 +914,10 @@ def system_prompt(settings: Settings | None = None) -> str:
         parts.append("For weather use the get_weather tool, never web_search. " + (
             f"The user lives in {home}: use it when they don't name a place." if home else
             "If they don't name a place and you don't know where they are, ask which city."))
+    if not s["learn_words"]:
+        parts.append("You can't save words or names: the user switched that off in Settings. "
+                     "If asked to remember a word or name, say you can't right now, and that "
+                     "\"Learn words by voice\" in Settings turns it back on.")
     if s["math_code"]:
         parts.append("MATH: for any calculation with more than one simple step (percentages, "
                      "interest, tips, splitting a bill, conversions, dates and ages, statistics, "
@@ -1755,12 +1773,21 @@ def breaks_language_lock(sentence: str, locked: str) -> bool:
     return target not in scripts  # e.g. a Tamil lock needs Tamil script
 
 
+def indian_script(text: str) -> str | None:
+    """The Indian script a message is written in, or None. A couple of Devanagari names in
+    an English sentence ("about दिल्ली and मुंबई") don't make it a Hindi message."""
+    found = [script_of(ch) for ch in text]
+    scripts = [s for s in found if s not in (None, "latin")]
+    if not scripts or len(scripts) < 0.4 * (len(scripts) + found.count("latin")):
+        return None
+    return max(set(scripts), key=scripts.count)
+
+
 def auto_lock(text: str) -> str:
     """In auto mode: if you wrote in an Indian script, the reply must use it too."""
-    scripts = [script_of(ch) for ch in text if script_of(ch) not in (None, "latin")]
-    if not scripts:
+    main = indian_script(text)
+    if not main:
         return "auto"
-    main = max(set(scripts), key=scripts.count)
     return "hinglish" if main == "hi" else main if main in LOCK_SCRIPT else "auto"
 
 
@@ -2054,8 +2081,10 @@ class Brain:
         if locked != "auto":
             return locked
         last = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), "")
-        scripts = [script_of(ch) for ch in last if script_of(ch) not in (None, "latin")]
-        return max(set(scripts), key=scripts.count) if scripts else self.heard_lang
+        if main := indian_script(last):
+            return main
+        # No Indian script in it (typed English after a Bengali turn, say): not regional.
+        return "en" if self.heard_lang in REGIONAL_LANGS else self.heard_lang
 
     def regional_llm(self) -> str | None:
         """The first installed model from REGIONAL_MODELS (checked at most every 5 minutes)."""
@@ -2237,6 +2266,15 @@ class Brain:
         return {"logprob": avg("avg_logprob"), "no_speech": avg("no_speech_prob"),
                 "ratio": max(s.get("compression_ratio", 1) for s in segs)}
 
+    def indic_alternatives(self) -> list[str]:
+        """Indian languages other than Hindi you use: the locked reply language, and any
+        you've spoken clearly at least twice."""
+        locked = self.settings["reply_language"]
+        alts = [locked] if locked in REGIONAL_LANGS else []
+        alts += [l for l, n in sorted(self.lang_counts.items(), key=lambda x: -x[1])
+                 if n >= 2 and l in REGIONAL_LANGS and l not in alts]
+        return alts[:2]
+
     def known_languages(self) -> set[str]:
         """Languages you actually speak: English and Hindi, plus any you use with confidence."""
         locked = self.settings["reply_language"]
@@ -2269,6 +2307,15 @@ class Brain:
         result = run(self.language)
         lang = result.get("language") or self.language or "en"
         quality = self.quality(result)
+        if lang in ("hi", "ur") and self.language is None:
+            # Whisper often takes Bengali, Punjabi, Gujarati or Marathi for Hindi. If you use
+            # one of those (locked, or spoken lately), try it too and keep the surer reading.
+            for alt in self.indic_alternatives():
+                other = run(alt)
+                oq = self.quality(other)
+                if oq.get("logprob", -9) > quality.get("logprob", -9) + 0.05:
+                    result, lang, quality = other, alt, oq
+                    break
         if lang == "ur":
             # Spoken Hindi/Hinglish often gets detected as Urdu: same speech, other script.
             result, lang = run("hi"), "hi"
@@ -2296,6 +2343,16 @@ class Brain:
         hint = " ".join(re.sub(r"[^\w\s]", "", self.hearing_context().lower()).split())
         if not why and len(said) >= 4 and " ".join(said) in hint:
             why = "copied from the conversation hint"  # Whisper echoing its prompt on noise
+        if why.startswith("repeating itself") and voiced_secs >= 1.0 and self.hearing.ready:
+            # Real speech decoded as a loop ("50.7.4.2.1.1.1…"), most often in Bengali:
+            # one more try with the accurate model before throwing your words away.
+            retry = self.transcribe(audio, model=self.hearing.better, language=lang)
+            rq = self.heard_quality
+            if not heard_noise(retry, rq, self.heard_lang, known, voiced_secs):
+                log("hearing", f"{text[:40]!r} was a decoding loop; heard {retry!r}")
+                text, why, q, lang = retry, "", rq, self.heard_lang
+            else:
+                self.heard_lang = lang
         if why.startswith("unexpected language"):
             # Short words get misdetected ("Stop." as Arabic): retry in your usual
             # language and keep it only if Whisper is sure this time.
@@ -2308,8 +2365,10 @@ class Brain:
                     and rq.get("logprob", -9) > bar
                     and not heard_noise(retry, rq, usual, known, voiced_secs)):
                 log("hearing", f"{text!r} was {usual!r}: {retry!r}")
-                text, why, q, lang = retry, "", rq, usual
-                self.heard_lang = usual
+                same = norm_words(retry) == norm_words(text)  # same words: keep its language
+                text, why, q = retry, "", rq
+                lang = lang if same else usual
+                self.heard_lang = lang
         if not why and q.get("logprob", -1) > -0.4:  # clearly heard: you speak this language
             self.lang_counts[lang] = self.lang_counts.get(lang, 0) + 1
         return text, why
@@ -2372,6 +2431,9 @@ class Brain:
                 text = self.cleanup(payload)
             else:
                 text = payload
+                typed = auto_lock(text)  # typing Bengali, Tamil…: you use that language
+                if typed in REGIONAL_LANGS:
+                    self.lang_counts[typed] = self.lang_counts.get(typed, 0) + 1
             audio = payload if kind == "audio" else info.get("audio")
             shown = text
             if audio is not None:
@@ -2683,6 +2745,12 @@ class Brain:
                                  f"(In context, the user means: {question})"})
         if (need := lookup_first(question, self.settings)) and not interrupted.is_set():
             messages.append({"role": "system", "content": self.lookup(*need)})
+        if not self.settings["learn_words"] and REMEMBER_ASK.search(last_user):
+            # The model happily says "I'll remember it" even with no way to: tell it plainly.
+            messages.append({"role": "system", "content": "Word learning is switched off, so "
+                             "you can't save this. Say so in one short sentence, and that "
+                             "\"Learn words by voice\" in Settings turns it back on. Don't "
+                             "say you'll remember it."})
         think = needs_thinking(question, self.settings)
         if think:
             log("think", "reasoning before answering")
@@ -2695,16 +2763,21 @@ class Brain:
         said_thinking = False
         for _round in range(5):  # a couple of searches, a retry after a repeat, a cut-off think
             buffer, full, tool_calls = "", "", []
-            retry_lock = cut_thinking = False
+            retry_lock = cut_thinking = looping = False
+            dropped = 0  # repeats dropped in a row: the model may be stuck in a loop
             tools = [t for t in TOOLS if self.settings[TOOL_SETTING[t["function"]["name"]]]]
             playing = self.role and self.settings["role_play"]
             model = self.llm
             stream = self.client.chat(model=model, messages=messages, tools=tools or None,
                                       stream=True, think=think_arg(model, think),  # a character: livelier, less predictable
-                                      options={"temperature": 0.95, "top_p": 0.95} if playing else None)
+                                      options={
+                # A cap and a wider repeat window: qwen3 sometimes loops ("The man says…
+                # The bartender says…") and never stops, which looked like a hang.
+                "num_predict": 3000 if think else 700, "repeat_last_n": 256,
+                **({"temperature": 0.95, "top_p": 0.95} if playing else {})})
             started = time.time()
             for chunk in stream:
-                if interrupted.is_set() or retry_lock:
+                if interrupted.is_set() or retry_lock or looping:
                     break
                 msg = chunk.message
                 if getattr(msg, "thinking", None) and not think:
@@ -2733,7 +2806,14 @@ class Brain:
                         if not words.strip() and not expressive.tags_in(sentence):
                             continue
                         if words.strip() and repeat(words):
+                            dropped += 1
+                            if dropped >= 3:  # stuck repeating itself: end the reply here
+                                looping = True
+                                log("reply", "the model was repeating itself, stopped it")
+                                buffer = ""
+                                break
                             continue
+                        dropped = 0
                         if breaks_language_lock(words, locked) and not gave_up:
                             if not spoken.strip() and not retried:
                                 retry_lock = True  # nothing said yet: regenerate the reply
@@ -2788,8 +2868,16 @@ class Brain:
             tail = buffer  # as the model wrote it, for the chat
             buffer = tidy_sentence(buffer)
             words = expressive.strip_tags(buffer)
-            if breaks_language_lock(words, locked) and spoken.strip() and not gave_up:
-                buffer = words = ""
+            if breaks_language_lock(words, locked) and not gave_up:
+                if spoken.strip():
+                    buffer = words = ""
+                elif not retried and not interrupted.is_set():
+                    # A short reply ("पेरिस.") arrives whole at the end: check it too.
+                    retried = True
+                    log("language", f"reply broke the {locked!r} lock, regenerating")
+                    messages.append({"role": "system", "content": "Your last reply was in the "
+                                     "wrong language. " + locked_language_note(locked)})
+                    continue
             if words.strip() and repeat(words):
                 buffer = words = ""
             if not buffer.strip() and not spoken.strip() and skipped and not tool_calls:
