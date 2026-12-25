@@ -253,7 +253,8 @@ CLIPS = [
     ("s2_think", ("2", "Thinks deeply"), [
         (1.6, 12.0, "fast", "Tricky questions? It thinks first."),
         (12.0, 30.8, "fast", "Watch the reasoning live; it folds away when done."),
-        (30.8, 37.6, "play", None)],
+        (30.8, 33.6, "play", None),
+        (35.3, 37.6, "play", None)],
      [(0, "type"), (8.0, "chat"), (31.0, "chat")]),
     ("s9e_bill", ("3", "Math with code"), [
         (1.6, 41.7, "fast", "For sums, tips and bill splits, it writes Python, runs it in a locked-down sandbox, and shows the code and exact result."),
