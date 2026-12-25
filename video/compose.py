@@ -82,7 +82,7 @@ def ease(u):
     return u * u * (3 - 2 * u)
 
 def camera_at(keys, t):
-    """keys: [(video_t, preset)] sorted. Holds each, easing 0.9 s into the next."""
+    """keys: [(video_t, preset)] sorted. Holds each, easing 0.6 s into the next."""
     if not keys:
         return PRESETS["full"]
     prev = PRESETS[keys[0][1]]
@@ -90,7 +90,7 @@ def camera_at(keys, t):
         target = PRESETS[name]
         if t < kt:
             return prev
-        u = ease((t - kt) / 0.9)
+        u = ease((t - kt) / 0.6)
         cur = tuple(p + (q - p) * u for p, q in zip(prev, target))
         if i + 1 < len(keys) and t >= keys[i + 1][0]:
             prev = target
@@ -200,7 +200,7 @@ def title_card(frame_path, t, lines, fade_in=0.0):
     ov = Image.new("RGBA", (CW, CH), (0, 0, 0, 0))
     d = ImageDraw.Draw(ov)
     for (text, size, weight, y, at) in lines:
-        a = ease((t - at) / 0.8)
+        a = ease((t - at) / 0.4)
         if a <= 0:
             continue
         f = font(weight, size)
@@ -243,68 +243,68 @@ def synth_lines(lines, voice="am_michael", speed=1.0, lang="en-us"):
 # (fast-forwarded to fit the narration, app voice muted).
 CLIPS = [
     ("s1_talk", ("1", "Just talk"), [
-        (1.6, 5.6, "fast", "Just talk to it, or type."),
-        (5.6, 13.0, "play", None),
-        (19.6, 33.0, "fast", "Short questions get short answers. Bigger ones get a real explanation, formatted while it speaks."),
+        (1.6, 5.6, "fast", "Talk to it, or type."),
+        (5.6, 9.7, "play", None),
+        (19.6, 33.0, "fast", "Short questions get short answers; bigger ones, a full formatted explanation."),
         (33.0, 36.7, "play", None),
         (36.7, 40.3, "fast", None),
         (40.3, 44.8, "play", None)],
      [(0, "type"), (5.0, "chat"), (19.6, "type"), (24.0, "chat"), (40.0, "chat_mid")]),
     ("s2_think", ("2", "Thinks deeply"), [
-        (1.6, 12.0, "fast", "For tricky questions, it thinks first."),
-        (12.0, 30.8, "fast", "You can watch the reasoning live. When it's done, it folds away."),
-        (30.8, 40.2, "play", None)],
+        (1.6, 12.0, "fast", "Tricky questions? It thinks first."),
+        (12.0, 30.8, "fast", "Watch the reasoning live; it folds away when done."),
+        (30.8, 37.6, "play", None)],
      [(0, "type"), (8.0, "chat"), (31.0, "chat")]),
     ("s9e_bill", ("3", "Math with code"), [
-        (1.6, 41.7, "fast", "For maths, it doesn't guess. For sums, tips and bill splits, it writes a few lines of Python, runs them in a locked-down sandbox, and shows you the code and the exact result."),
-        (41.7, 47.6, "play", None)],
+        (1.6, 41.7, "fast", "For sums, tips and bill splits, it writes Python, runs it in a locked-down sandbox, and shows the code and exact result."),
+        (41.7, 47.2, "play", None)],
      [(0, "type"), (8.0, "chat"), (30.0, "chat_mid")]),
     ("s9f_fd", ("3", "Math with code"), [
-        (0.9, 46.6, "fast", "Interest, loans, dates and statistics work the same way. The numbers are calculated, not made up, so they come out right every time."),
+        (0.9, 46.6, "fast", "Interest, loans, dates and statistics too: calculated, never guessed."),
         (46.6, 58.5, "play", None)],
      [(0, "chat_mid"), (6.0, "chat_mid"), (44.0, "chat_low")]),
     ("s3_search", ("4", "Live answers"), [
-        (1.6, 22.6, "fast", "Need something live? Ask about the weather, and it checks a live forecast."),
+        (1.6, 22.6, "fast", "Weather comes from a live forecast."),
         (22.6, 29.0, "play", None)],
      [(0, "type"), (6.5, "chat"), (22.0, "chat_mid")]),
     ("s3b_web", ("4", "Live answers"), [
-        (1.6, 20.1, "fast", "Or anything current. It asks several search engines at once, reads the best pages, and shows you its sources as cards."),
+        (1.6, 20.1, "fast", "For anything current, it asks several search engines, reads the top pages, and shows its sources."),
         (20.1, 30.2, "play", None)],
      [(0, "type"), (6.0, "chat"), (19.0, "chat_mid")]),
     ("s4b_feel", ("5", "Real feelings"), [
-        (1.6, 7.5, "fast", "Its voice can laugh, sigh and react, like a person."),
-        (7.5, 15.9, "play", None),
-        (19.2, 31.2, "fast", "And if you're rude, it lets you know."),
-        (31.2, 38.3, "play", None)],
+        (1.6, 10.6, "fast", "Its voice laughs, sighs and reacts."),
+        (10.6, 15.9, "play", None),
+        (19.2, 31.2, "fast", "Be rude, and it lets you know."),
+        (31.2, 35.7, "play", None)],
      [(0, "type"), (6.0, "chat"), (24.5, "type"), (29.0, "chat_mid")]),
     ("s5_role", ("6", "Role-play"), [
-        (1.6, 18.2, "fast", "Ask it to role-play, and it becomes that character, with a name, a life story, and a voice to match."),
-        (18.2, 24.4, "play", None),
-        (24.4, 37.8, "fast", "It stays in character, and its mood shifts a little every turn."),
+        (1.6, 18.2, "fast", "Ask it to role-play: it takes a name, a life story and a matching voice."),
+        (18.2, 23.0, "play", None),
+        (23.0, 37.8, "fast", "It stays in character; its mood shifts each turn."),
         (37.8, 44.9, "play", None)],
      [(0, "type"), (16.5, "badge"), (21.5, "chat"), (36.0, "chat")]),
     ("s6_accent", ("7", "Nine accents"), [
-        (0.4, 10.0, "fast", "Pick from nine accents: Indian, American, British, Japanese, Chinese, Spanish, French, Italian, and Brazilian.")],
+        (0.4, 10.0, "fast", "Nine accents: Indian, American, British, Japanese, Chinese, Spanish, French, Italian and Brazilian.")],
      [(0, "full"), (2.0, "picker"), (5.5, "picker_low")]),
     ("s7e_interrupt", ("8", "Interrupt any time"), [
-        (1.6, 24.4, "fast", "Interrupt it any time. It remembers only what you actually heard."),
+        (1.6, 24.4, "fast", "Interrupt any time; it remembers only what you heard."),
         (24.4, 31.0, "play", None),
-        (31.0, 39.2, "fast", "It answers your new question first, then picks up the point you missed."),
-        (39.2, 57.5, "play", None)],
+        (31.0, 39.2, "fast", "It answers the new question, then returns to what you missed."),
+        (39.2, 54.6, "play", None)],
      [(0, "type"), (20.0, "chat"), (27.5, "type"), (31.5, "chat"), (45.0, "chat_mid")]),
     ("s8_hindi", ("9", "Hindi & Hinglish"), [
-        (1.6, 21.1, "fast", "And it speaks Hindi and Hinglish too."),
+        (1.6, 21.1, "fast", "It speaks Hindi and Hinglish too."),
         (21.1, 30.0, "play", None)],
      [(0, "type"), (6.0, "chat")]),
     ("s10b_tour", ("10", "Make it yours"), [
-        (0.5, 10.8, "fast", "Every feature has its own switch: personality, the expressive voice, role-play, thinking, maths and search. Whatever you change stays on your computer."),
-        (10.8, 19.9, "fast", "Pick a voice, an accent and a speaking speed. Teach it your voice so it ignores the TV, and add names it should spell right."),
-        (19.9, 25.0, "fast", "And every conversation is saved, so you can pick up right where you left off.")],
+        (0.5, 10.8, "fast", "Every feature has a switch: personality, expressive voice, role-play, thinking, maths, search. Settings stay on your computer."),
+        (10.8, 19.9, "fast", "Choose voice, accent and speed; teach it your voice to ignore the TV; add names to spell right."),
+        (19.9, 25.0, "fast", "Every chat is saved, to pick up later.")],
      [(0, "full"), (1.5, "sheet"), (6.0, "sheet_low"), (10.8, "sheet"), (19.9, "sheet")]),
 ]
-INTRO_NARR = "Meet VibeBuddy: a voice buddy that lives on your computer, on Mac, Windows, or Linux. It listens, thinks, and talks back, and the AI runs right on your machine."
-OUTRO_NARR = "VibeBuddy. Private, expressive, and yours. It's open source, so grab it on GitHub."
-GAP = 0.35  # breathing room after a narration line
+INTRO_NARR = "VibeBuddy: a voice buddy for Mac, Windows and Linux. It listens, thinks and talks back, with the AI running on your machine."
+OUTRO_NARR = "VibeBuddy: private, expressive, open source. Get it on GitHub."
+GAP = 0.15  # breathing room after a narration line
 
 
 def build():
@@ -319,11 +319,12 @@ def build():
 
     # intro: Gemini clip
     intro = sorted(glob.glob(f"{HERE}/intro_frames/*.jpg"))
-    intro_len = 8.5
-    audio.append((0.8, narr[INTRO_NARR], "narr"))
+    lead = 0.3
+    intro_len = lead + len(narr[INTRO_NARR]) / SR + 0.2
+    audio.append((lead, narr[INTRO_NARR], "narr"))
     for i in range(int(intro_len * FPS)):
         timeline.append(("intro", intro[min(i, len(intro) - 1)], i / FPS,
-                         INTRO_NARR if 0.8 <= i / FPS <= 0.8 + len(narr[INTRO_NARR]) / SR else None))
+                         INTRO_NARR if lead <= i / FPS <= lead + len(narr[INTRO_NARR]) / SR else None))
     t_video = intro_len
 
     for name, chip, segs, cams in CLIPS:
@@ -336,7 +337,7 @@ def build():
             if mode == "play":
                 dur, speed = b - a, 1.0
             elif not line:  # a silent wait: just skip through it
-                speed = 4.0
+                speed = 8.0
                 dur = (b - a) / speed
             else:
                 nd = len(narr[line]) / SR + GAP
@@ -368,8 +369,8 @@ def build():
         t_video = len(timeline) / FPS
 
     # outro
-    outro_len = 8.0
-    audio.append((t_video + 0.6, narr[OUTRO_NARR], "narr"))
+    outro_len = 0.3 + len(narr[OUTRO_NARR]) / SR + 0.8
+    audio.append((t_video + 0.3, narr[OUTRO_NARR], "narr"))
     n_intro = len(intro)
     for i in range(int(outro_len * FPS)):
         idx = max(0, n_intro - 1 - i)  # play the clip backwards, so it ends where it began
@@ -380,15 +381,15 @@ def build():
 def render_frame(item):
     if item[0] == "intro":
         _, path, t, cap = item
-        img = title_card(path, t, [("VibeBuddy", 120, "ExtraBold", 380, 0.6),
-                                   ("Your voice buddy for Mac, Windows and Linux", 40, "Medium", 530, 1.6)])
+        img = title_card(path, t, [("VibeBuddy", 120, "ExtraBold", 380, 0.1),
+                                   ("Your voice buddy for Mac, Windows and Linux", 40, "Medium", 530, 0.5)])
         overlay(img, None, cap)
         return img.tobytes()
     if item[0] == "outro":
         _, path, t, _ = item
-        img = title_card(path, t, [("VibeBuddy", 110, "ExtraBold", 330, 0.3),
-                                   ("Local · Expressive · Open source", 40, "Medium", 470, 1.0),
-                                   ("github.com/Sumit884-byte/vibebuddy", 36, "SemiBold", 560, 1.8)])
+        img = title_card(path, t, [("VibeBuddy", 110, "ExtraBold", 330, 0.0),
+                                   ("Local · Expressive · Open source", 40, "Medium", 470, 0.3),
+                                   ("github.com/Sumit884-byte/vibebuddy", 36, "SemiBold", 560, 0.6)])
         return img.tobytes()
     name, path, cam, chip, cap, alpha = item
     return draw_stage(path, cam, chip, cap, alpha).tobytes()

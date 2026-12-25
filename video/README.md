@@ -1,6 +1,6 @@
 # Demo video
 
-How the 4-minute demo video is made. It's a screen recording of the real app, framed Recordly-style, with VibeBuddy's own voice.
+How the demo video (about 3.5 minutes) is made. It's a screen recording of the real app, framed Recordly-style, with VibeBuddy's own voice.
 
 1. **Record the voice.** `TAPE_DIR=video/tape VIBEBUDDY_PROFILE=/tmp/vb-demo .venv/bin/python video/tape_engine.py` runs VibeBuddy on port 8799 with a fresh profile. It saves every audio chunk the window would play, with timestamps, into `video/tape/`.
 2. **Record the screen.** Start `video/watch.sh`, which copies frames out of Aside's REPL session folders. Then play each scene in the [Aside](https://aside.com) browser with `aside repl --file video/scenes/<scene>.js`. Each scene types into the app and saves screenshots (about 10 fps) to `video/frames/<scene>/`. To write a new scene, run `python video/mkscene.py <name> '<steps as JSON>'`. Keep each scene under 2 minutes, which is how long one `aside repl` run may last, and split longer ones. Aside skips a `sleep()` that follows a click, so use a busy-wait to hold the camera on something.
