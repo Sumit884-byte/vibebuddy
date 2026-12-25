@@ -3,11 +3,21 @@
 # (vibebuddy.py) in this folder, so every feature, setting and chat is shared with the web UI.
 # Usage: ./scripts/make_native_app.sh            -> dist/native/VibeBuddy.app
 #        ./scripts/make_native_app.sh --install  -> also installs it to /Applications
+#        ./scripts/make_native_app.sh --release 1.0.0 -> dist/VibeBuddy-macOS.dmg to share:
+#          the engine and uv ride inside the app; on first launch it sets itself up in
+#          ~/Library/Application Support/VibeBuddy, so it doesn't need this folder.
 # Needs only the Xcode Command Line Tools (no Xcode).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/dist/native/VibeBuddy.app"
+UV_VERSION=0.12.20   # the uv bundled into release builds
+MODE="${1:-}"
+VERSION=1.0.0
+if [[ "$MODE" == "--release" ]]; then
+  VERSION="${2:?usage: make_native_app.sh --release VERSION}"
+  APP="$ROOT/dist/release/VibeBuddy.app"
+fi
 
 echo "Compiling the native app..."
 (cd "$ROOT/mac" && swift build -c release)
@@ -34,8 +44,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>VibeBuddy</string>
   <key>CFBundleDisplayName</key><string>VibeBuddy</string>
   <key>CFBundleIdentifier</key><string>local.vibebuddy.native</string>
-  <key>CFBundleVersion</key><string>1.0.0</string>
-  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleExecutable</key><string>VibeBuddy</string>
   <key>CFBundleIconFile</key><string>VibeBuddy</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -47,12 +57,34 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <string>VibeBuddy listens to your voice so you can talk to your assistant. Audio stays on this Mac.</string>
   <key>NSAppTransportSecurity</key>
   <dict><key>NSAllowsLocalNetworking</key><true/></dict>
-  <key>VibeBuddyRoot</key><string>$ROOT</string>
+$( [[ "$MODE" == "--release" ]] || echo "  <key>VibeBuddyRoot</key><string>$ROOT</string>" )
 </dict>
 </plist>
 PLIST
 printf 'APPL????' > "$APP/Contents/PkgInfo"
-codesign --force -s - "$APP" >/dev/null
+
+if [[ "$MODE" == "--release" ]]; then
+  "$ROOT/scripts/stage_release.sh" "$APP/Contents/Resources/engine" "$VERSION"
+  echo "Adding uv $UV_VERSION..."
+  TMP="$(mktemp -d)"
+  curl -fsSL "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-aarch64-apple-darwin.tar.gz" \
+    | tar -xz -C "$TMP"
+  cp "$TMP/uv-aarch64-apple-darwin/uv" "$APP/Contents/Resources/uv"
+  rm -rf "$TMP"
+fi
+codesign --force --deep -s - "$APP" >/dev/null
+
+if [[ "$MODE" == "--release" ]]; then
+  DMG="$ROOT/dist/VibeBuddy-macOS.dmg"
+  STAGE="$ROOT/dist/release/dmg"
+  rm -rf "$STAGE" "$DMG" && mkdir -p "$STAGE"
+  ditto "$APP" "$STAGE/VibeBuddy.app"
+  ln -s /Applications "$STAGE/Applications"
+  hdiutil create -volname "VibeBuddy" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+  rm -rf "$STAGE"
+  echo "Done: $DMG"
+  exit 0
+fi
 
 if [[ "${1:-}" == "--install" ]]; then
   DEST=/Applications

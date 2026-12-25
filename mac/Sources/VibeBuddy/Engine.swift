@@ -15,17 +15,32 @@ final class Engine: ObservableObject {
     private var process: Process?
     let root: URL
     let logURL: URL
+    /// The engine shipped inside the app (downloaded release builds). It is copied to
+    /// Application Support and set up there, since the engine writes its models and profile
+    /// next to itself and an app bundle must stay unchanged.
+    let bundled: URL?
+    private let support: URL
 
     init() {
         let home = FileManager.default.homeDirectoryForCurrentUser
+        // VIBEBUDDY_SUPPORT lets a test install go somewhere other than the real one.
+        support = ProcessInfo.processInfo.environment["VIBEBUDDY_SUPPORT"].map { URL(fileURLWithPath: $0) }
+            ?? home.appendingPathComponent("Library/Application Support/VibeBuddy")
+        let shipped = Bundle.main.resourceURL?.appendingPathComponent("engine")
+        var bundled: URL? = nil
         if let path = Bundle.main.object(forInfoDictionaryKey: "VibeBuddyRoot") as? String, !path.isEmpty {
             root = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
         } else if let env = ProcessInfo.processInfo.environment["VIBEBUDDY_ROOT"] {
             root = URL(fileURLWithPath: env)
+        } else if let shipped, FileManager.default.fileExists(
+                    atPath: shipped.appendingPathComponent("vibebuddy.py").path) {
+            bundled = shipped
+            root = support.appendingPathComponent("engine")
         } else {
             // Built by scripts/make_native_app.sh, the app always knows its folder (VibeBuddyRoot).
             root = home.appendingPathComponent("dev/VibeBuddy")
         }
+        self.bundled = bundled
         let logs = home.appendingPathComponent("Library/Logs/VibeBuddy")
         try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         logURL = logs.appendingPathComponent("server.log")
@@ -112,6 +127,8 @@ final class Engine: ObservableObject {
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
 
+        if bundled != nil, !(await install()) { return }
+
         let python = root.appendingPathComponent(".venv/bin/python")
         let script = root.appendingPathComponent("vibebuddy.py")
         guard FileManager.default.fileExists(atPath: python.path),
@@ -158,6 +175,65 @@ final class Engine: ObservableObject {
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
         phase = .failed("The engine took too long to start. Details are in \(logURL.path).")
+    }
+
+    /// Release builds: copy the shipped engine to Application Support (again after an update)
+    /// and install its Python packages with the bundled uv. Keeps .venv, models and profile.
+    private func install() async -> Bool {
+        guard let bundled else { return true }
+        let fm = FileManager.default
+        let stamp = root.appendingPathComponent(".installed")
+        let want = (try? String(contentsOf: bundled.appendingPathComponent("RELEASE"), encoding: .utf8)) ?? "dev"
+        let have = try? String(contentsOf: stamp, encoding: .utf8)
+        let python = root.appendingPathComponent(".venv/bin/python")
+        if have == want && fm.fileExists(atPath: python.path) { return true }
+
+        detail = have == nil ? "Setting up VibeBuddy for the first time…" : "Updating VibeBuddy…"
+        do {
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            for name in try fm.contentsOfDirectory(atPath: bundled.path) {
+                let dest = root.appendingPathComponent(name)
+                if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                try fm.copyItem(at: bundled.appendingPathComponent(name), to: dest)
+            }
+        } catch {
+            phase = .failed("Couldn't copy VibeBuddy's engine to \(root.path): \(error.localizedDescription)")
+            return false
+        }
+
+        detail = "Installing VibeBuddy's Python packages (one time, a few minutes)…"
+        guard let uv = Bundle.main.resourceURL?.appendingPathComponent("uv"),
+              fm.isExecutableFile(atPath: uv.path) else {
+            phase = .failed("This copy of VibeBuddy is missing its installer (uv). Download it again.")
+            return false
+        }
+        if !fm.fileExists(atPath: logURL.path) { fm.createFile(atPath: logURL.path, contents: nil) }
+        let log = try? FileHandle(forWritingTo: logURL)
+        log?.seekToEndOfFile()
+        log?.write("\n--- VibeBuddy setup \(Date()) (\(want.trimmingCharacters(in: .whitespacesAndNewlines))) ---\n".data(using: .utf8)!)
+        let p = Process()
+        p.executableURL = uv
+        p.arguments = ["sync", "--frozen", "--no-dev"]
+        p.currentDirectoryURL = root
+        var env = ProcessInfo.processInfo.environment
+        env["UV_PYTHON_INSTALL_DIR"] = support.appendingPathComponent("python").path
+        env["UV_NO_PROGRESS"] = "1"
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+        p.environment = env
+        if let log { p.standardOutput = log; p.standardError = log }
+        let status: Int32 = await withCheckedContinuation { done in
+            p.terminationHandler = { done.resume(returning: $0.terminationStatus) }
+            do { try p.run() } catch {
+                p.terminationHandler = nil
+                done.resume(returning: -1)
+            }
+        }
+        guard status == 0 else {
+            phase = .failed("Setting up VibeBuddy failed. Check your internet connection; it retries by itself. Details are in \(logURL.path).")
+            return false
+        }
+        try? want.write(to: stamp, atomically: true, encoding: .utf8)
+        return true
     }
 
     /// Stops the engine if this app started it.

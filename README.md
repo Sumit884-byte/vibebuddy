@@ -5,9 +5,9 @@
 </p>
 
 <p align="center">
-  <a href="#macos"><img alt="Install on macOS" src="https://img.shields.io/badge/macOS-Install-8b5cf6?style=for-the-badge&logo=apple&logoColor=white"></a>
-  <a href="#windows"><img alt="Install on Windows" src="https://img.shields.io/badge/Windows-Install-0078D4?style=for-the-badge&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDMuNCA5LjggMnY5LjVIMHpNMTEgMS44IDI0IDB2MTEuNEgxMXpNMCAxMi42aDkuOFYyMkwwIDIwLjZ6TTExIDEyLjZoMTNWMjRsLTEzLTEuOHoiLz48L3N2Zz4="></a>
-  <a href="#linux"><img alt="Install on Linux" src="https://img.shields.io/badge/Linux-Install-f59e0b?style=for-the-badge&logo=linux&logoColor=white"></a>
+  <a href="https://github.com/Sumit884-byte/vibebuddy/releases/latest/download/VibeBuddy-macOS.dmg"><img alt="Download for macOS" src="https://img.shields.io/badge/macOS-Download-8b5cf6?style=for-the-badge&logo=apple&logoColor=white"></a>
+  <a href="https://github.com/Sumit884-byte/vibebuddy/releases/latest/download/VibeBuddy-Windows.zip"><img alt="Download for Windows" src="https://img.shields.io/badge/Windows-Download-0078D4?style=for-the-badge&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDMuNCA5LjggMnY5LjVIMHpNMTEgMS44IDI0IDB2MTEuNEgxMXpNMCAxMi42aDkuOFYyMkwwIDIwLjZ6TTExIDEyLjZoMTNWMjRsLTEzLTEuOHoiLz48L3N2Zz4="></a>
+  <a href="https://github.com/Sumit884-byte/vibebuddy/releases/latest/download/VibeBuddy-Linux.tar.gz"><img alt="Download for Linux" src="https://img.shields.io/badge/Linux-Download-f59e0b?style=for-the-badge&logo=linux&logoColor=white"></a>
   <a href="https://github.com/Sumit884-byte/vibebuddy/archive/refs/heads/main.zip"><img alt="Download the source as a zip" src="https://img.shields.io/badge/Source-.zip-334155?style=for-the-badge&logo=github&logoColor=white"></a>
 </p>
 
@@ -29,7 +29,19 @@ For hard questions it reasons first. You can open the reasoning to see how it go
 
 <img src="docs/screenshots/thinking.png" alt="The Thought it through card, opened, showing the assistant working out a savings question step by step" width="520">
 
-## Run
+## Download
+
+Get the app for your computer from the [latest release](https://github.com/Sumit884-byte/vibebuddy/releases/latest). Every version needs [Ollama](https://ollama.com) installed and running. The first start downloads the speech and language models (a few GB), so give it a few minutes.
+
+| | Download | How to install |
+|---|---|---|
+| **macOS** (Apple Silicon, macOS 14+) | [VibeBuddy-macOS.dmg](https://github.com/Sumit884-byte/vibebuddy/releases/latest/download/VibeBuddy-macOS.dmg) | Drag VibeBuddy into Applications. It isn't notarized by Apple yet, so the first time, right-click it and choose **Open**. On first launch it sets itself up in `~/Library/Application Support/VibeBuddy`. |
+| **Windows** 10/11 | [VibeBuddy-Windows.zip](https://github.com/Sumit884-byte/vibebuddy/releases/latest/download/VibeBuddy-Windows.zip) | Unzip, then double-click **Install VibeBuddy.cmd**. It installs to `%LOCALAPPDATA%\Programs\VibeBuddy` and adds Start Menu and Desktop shortcuts. |
+| **Linux** | [VibeBuddy-Linux.tar.gz](https://github.com/Sumit884-byte/vibebuddy/releases/latest/download/VibeBuddy-Linux.tar.gz) | `tar -xzf VibeBuddy-Linux.tar.gz && ./VibeBuddy/install.sh`. It installs to `~/.local/share/vibebuddy/app` and adds VibeBuddy to your app menu. |
+
+The Windows and Linux installers fetch [uv](https://docs.astral.sh/uv/) if it's missing and pull the `qwen3:8b` model when Ollama is installed. Afterwards you can delete the download.
+
+## Run from source
 
 You need [uv](https://docs.astral.sh/uv/), [Node.js](https://nodejs.org) 20+ and [Ollama](https://ollama.com) with the model pulled (`ollama pull qwen3:8b`). The speech models download on first start.
 
@@ -58,6 +70,8 @@ The native Mac app is recommended:
 ```sh
 ./scripts/make_native_app.sh --install   # builds the SwiftUI app in mac/ and installs it to /Applications
 ```
+
+`./scripts/make_native_app.sh --release 1.0.0` builds the shareable `dist/VibeBuddy-macOS.dmg` instead. That app carries its own engine and doesn't need this folder. Pushing a `v*` tag builds all three downloads with GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)), installs the Windows and Linux ones on real machines as a test, and attaches them to the release.
 
 A native Swift app that shows the same interface as the browser version, so it looks identical. It adds a menu-bar icon (it keeps listening when you close the window), a global mute shortcut (⌃⌥Space), and Start at Login. It starts the Python engine (`vibebuddy.py`) itself, so features, settings and chats are shared with the web UI. It needs only the Xcode Command Line Tools to build. Ollama must be running; allow microphone access when macOS asks.
 

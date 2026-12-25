@@ -1,0 +1,129 @@
+name: Release
+
+# Push a tag like v1.0.0 and this builds the three downloads and attaches them to the
+# GitHub release for that tag (creating it if needed):
+#   VibeBuddy-macOS.dmg      native app for Apple Silicon Macs, sets itself up on first launch
+#   VibeBuddy-Windows.zip    double-click "Install VibeBuddy.cmd"
+#   VibeBuddy-Linux.tar.gz   run ./install.sh
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build, like v1.0.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  windows-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the interface
+        working-directory: web
+        run: npm ci && npm run build
+      - name: Package
+        run: |
+          VERSION="${TAG#v}"
+          mkdir -p out
+          ./scripts/stage_release.sh stage/VibeBuddy "$VERSION"
+          cp "scripts/release/Install VibeBuddy.cmd" stage/VibeBuddy/
+          (cd stage && zip -qr ../out/VibeBuddy-Windows.zip VibeBuddy)
+          rm "stage/VibeBuddy/Install VibeBuddy.cmd"
+          cp scripts/release/install.sh stage/VibeBuddy/
+          tar -czf out/VibeBuddy-Linux.tar.gz -C stage VibeBuddy
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-linux
+          path: out/*
+
+  mac:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the interface
+        working-directory: web
+        run: npm ci && npm run build
+      - name: Build the app and disk image
+        run: ./scripts/make_native_app.sh --release "${TAG#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: dist/VibeBuddy-macOS.dmg
+
+  # Install each download the way a user would, before anything is published.
+  test-windows:
+    needs: windows-linux
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-linux
+      - name: Install from the zip
+        shell: pwsh
+        run: |
+          Expand-Archive VibeBuddy-Windows.zip -DestinationPath dl
+          powershell -NoProfile -ExecutionPolicy Bypass -File dl\VibeBuddy\scripts\install_windows.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $app = Join-Path $env:LOCALAPPDATA "Programs\VibeBuddy"
+          foreach ($f in @("vibebuddy.py", "web\dist\index.html", ".venv\Scripts\pythonw.exe")) {
+            if (-not (Test-Path (Join-Path $app $f))) { throw "missing $f" }
+          }
+          $lnk = Join-Path ([Environment]::GetFolderPath("Programs")) "VibeBuddy.lnk"
+          if (-not (Test-Path $lnk)) { throw "no Start Menu shortcut" }
+          & (Join-Path $app ".venv\Scripts\python.exe") -c "import vibebuddy, mathcode; print('engine imports')"
+
+  test-linux:
+    needs: windows-linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-linux
+      - name: Install from the tarball
+        run: |
+          mkdir dl && tar -xzf VibeBuddy-Linux.tar.gz -C dl
+          ./dl/VibeBuddy/install.sh
+          APP="$HOME/.local/share/vibebuddy/app"
+          test -f "$APP/web/dist/index.html"
+          test -f "$HOME/.local/share/applications/vibebuddy.desktop"
+          (cd "$APP" && .venv/bin/python -c "import vibebuddy, mathcode; print('engine imports')")
+
+  publish:
+    needs: [mac, test-windows, test-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -la out
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "VibeBuddy ${TAG#v}" --generate-notes
+          gh release upload "$TAG" out/* --clobber
