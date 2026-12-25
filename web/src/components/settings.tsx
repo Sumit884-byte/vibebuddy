@@ -28,9 +28,10 @@ const GROUPS: { title: string; toggles: Toggle[] }[] = [
     toggles: [
       { key: "personality", label: "Personality", hint: "Warm, playful, has favourites and opinions. Off: neutral assistant." },
       { key: "greeting", label: "Greeting", hint: "Say hi when you press Start." },
-      { key: "remember_chat", label: "Remember our conversations", hint: "Save every chat on this Mac so you can reopen it from Chats. Off: new chats aren't saved." },
+      { key: "remember_chat", label: "Remember our conversations", hint: "Save every chat on this computer so you can reopen it from Chats. Off: new chats aren't saved." },
       { key: "expressive_voice", label: "Expressive voice", hint: "Laughs, sighs and moods (happy, angry, whispering…), in English and Hindi, in your chosen voice. Apple Silicon Macs; the first start downloads about 2 GB. Speaking speed applies to the standard voice only." },
       { key: "role_play", label: "Role-play", hint: "Say “act like a Japanese girl” or “be a pirate” and it becomes that character, with a made-up name and life story, a voice to match, and a mood that changes a little each time. Say “be yourself again” to stop. The character stays with that chat." },
+      { key: "math_code", label: "Math with code", hint: "For sums, percentages, bill splits, interest, dates and conversions it writes a few lines of Python and runs them, so the numbers come out exact. The code runs in a locked-down sandbox and shows up in the chat." },
       { key: "deep_thinking", label: "Think deeply", hint: "Reason step by step before answering hard questions (why, how, compare, maths, plans) or when you say “think carefully” / “soch ke batao”. Takes a few seconds longer." },
       { key: "learn_words", label: "Learn words by voice", hint: "“{name}, remember the name …” saves it." },
     ],
@@ -164,7 +165,7 @@ export function SettingsPanel({ r, prefs, setPrefs }: {
       <SheetContent className="w-full overflow-y-auto sm:max-w-md">
         <SheetHeader>
           <SheetTitle>Settings</SheetTitle>
-          <SheetDescription>Changes apply instantly and stay on this Mac.</SheetDescription>
+          <SheetDescription>Changes apply instantly and stay on this computer.</SheetDescription>
         </SheetHeader>
         <Tabs defaultValue="features" className="px-4 pb-6">
           <TabsList className="w-full">

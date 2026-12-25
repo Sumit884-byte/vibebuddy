@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
-import { Brain, ChevronRight, Drama, Globe, Languages, Lock, Mic, MicOff, Plus, SendHorizontal, Square, X } from "lucide-react"
+import { Brain, Calculator, ChevronRight, Drama, Globe, Languages, Lock, Mic, MicOff, Plus, SendHorizontal, Square, X } from "lucide-react"
 
 import { AnimatedList } from "@/components/ui/animated-list"
 import { AnimatedShinyText } from "@/components/ui/animated-shiny-text"
@@ -31,6 +31,7 @@ function stateLabel(state: BuddyState, query: string) {
     case "transcribing": return "Got it…"
     case "thinking": return "Thinking…"
     case "searching": return query ? `Searching “${query}”…` : "Searching the web…"
+    case "calculating": return "Working it out…"
     case "speaking": return "Speaking. Talk any time to interrupt"
   }
 }
@@ -59,7 +60,7 @@ function Orb({ levels, state, animated }: {
     return () => cancelAnimationFrame(raf)
   }, [levels])
 
-  const busy = state === "thinking" || state === "searching" || state === "transcribing"
+  const busy = state === "thinking" || state === "searching" || state === "calculating" || state === "transcribing"
   return (
     <div className="relative flex size-80 items-center justify-center">
       {animated && <Ripple mainCircleSize={150} numCircles={6} mainCircleOpacity={0.18} className="-inset-48 opacity-70 mask-[radial-gradient(circle,white_25%,transparent_70%)]" />}
@@ -171,6 +172,19 @@ function Formatted({ text }: { text: string }) {
 
 function Message({ item }: { item: TimelineItem }) {
   if (item.kind === "thought") return <Thought text={item.text} done={item.done} />
+  if (item.kind === "code") {
+    return (
+      <div className={cn("rounded-xl border p-3", item.ok ? "border-emerald-500/20 bg-emerald-500/5" : "border-amber-500/25 bg-amber-500/5")}>
+        <div className={cn("mb-2 flex items-center gap-2 text-xs font-medium", item.ok ? "text-emerald-300" : "text-amber-300")}>
+          <Calculator className="size-3.5" /> {item.ok ? "Worked it out with code" : "The code didn’t run"}
+        </div>
+        <pre className="max-h-48 overflow-auto rounded-lg border border-border/60 bg-background/60 p-2 font-mono text-[11px] leading-relaxed text-muted-foreground whitespace-pre-wrap">{item.code}</pre>
+        <p className="mt-2 font-mono text-xs whitespace-pre-wrap">
+          <span className="text-muted-foreground">{item.ok ? "= " : ""}</span>{item.output}
+        </p>
+      </div>
+    )
+  }
   if (item.kind === "search") {
     return (
       <div className="rounded-xl border border-sky-500/20 bg-sky-500/5 p-3">
@@ -339,7 +353,7 @@ export default function App() {
                         variant="secondary"
                         className="size-12 rounded-full"
                         onClick={r.interrupt}
-                        disabled={r.state !== "speaking" && r.state !== "thinking" && r.state !== "searching"}
+                        disabled={r.state !== "speaking" && r.state !== "thinking" && r.state !== "searching" && r.state !== "calculating"}
                       >
                         <Square className="fill-current" />
                       </Button>

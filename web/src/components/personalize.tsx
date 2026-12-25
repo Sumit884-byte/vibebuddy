@@ -137,7 +137,7 @@ export function Personalize({ r }: { r: Buddy }) {
       <SheetContent className="w-full overflow-y-auto sm:max-w-md">
         <SheetHeader>
           <SheetTitle>Personalize {r.name}</SheetTitle>
-          <SheetDescription>Everything stays on this Mac, in the profile folder.</SheetDescription>
+          <SheetDescription>Everything stays on this computer, in the profile folder.</SheetDescription>
         </SheetHeader>
         <div className="space-y-6 px-4 pb-6">
           <VoiceSection r={r} />

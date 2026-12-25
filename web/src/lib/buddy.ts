@@ -7,6 +7,7 @@ export type BuddyState =
   | "transcribing"
   | "thinking"
   | "searching"
+  | "calculating"
   | "speaking"
 
 export type Profile = {
@@ -24,6 +25,7 @@ export type TimelineItem =
   | { kind: "assistant"; id: string; text: string; interrupted?: boolean }
   | { kind: "search"; id: string; query: string; results: SearchResult[] }
   | { kind: "thought"; id: string; text: string; done: boolean }
+  | { kind: "code"; id: string; code: string; output: string; ok: boolean }
 
 /** Captures the mic, downsamples to 16 kHz mono int16 and posts ~60 ms chunks. */
 const MIC_WORKLET = `
@@ -248,6 +250,9 @@ export function useBuddy() {
             break
           case "search":
             upsert({ kind: "search", id: `${msg.id}-${msg.query}`, query: msg.query, results: msg.results })
+            break
+          case "code":
+            upsert({ kind: "code", id: msg.id, code: msg.code, output: msg.output, ok: msg.ok })
             break
           case "mic":
             setError((e) => (msg.silent ? MIC_SILENT : e === MIC_SILENT ? null : e))

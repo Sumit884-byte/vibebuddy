@@ -33,6 +33,7 @@ from pathlib import Path
 import numpy as np
 
 import expressive
+import mathcode
 import search
 import webrtcvad
 from aiohttp import WSMsgType, web
@@ -40,7 +41,7 @@ from aiohttp import WSMsgType, web
 ROOT = Path(__file__).parent
 MODELS_DIR = ROOT / "models"
 WEB_DIST = ROOT / "web" / "dist"
-# Your voice print, word list and correction logs (stays on this Mac).
+# Your voice print, word list and correction logs (stays on this computer).
 PROFILE_DIR = Path(os.environ.get("VIBEBUDDY_PROFILE") or ROOT / "profile")
 SPEAKER_MODEL = "wespeaker_en_voxceleb_resnet34.onnx"
 SPEAKER_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
@@ -247,6 +248,7 @@ class Settings:
         "expressive_voice": True,    # laughs, sighs and moods (Chatterbox, Apple Silicon)
         "deep_thinking": True,       # reason step by step before answering hard questions
         "role_play": True,           # "act like ..." plays a character, in a voice to match
+        "math_code": True,           # write and run a little Python to get maths exactly right
         "assistant_name": DEFAULT_NAME,  # whatever the user calls their assistant
         # talking over the assistant
         "talk_over": True,           # you can interrupt her by talking
@@ -615,6 +617,23 @@ TOOLS = [{
 }, {
     "type": "function",
     "function": {
+        "name": "run_python",
+        "description": "Run a short Python program to calculate something exactly: arithmetic, "
+                       "percentages, tips and bill splits, interest and loans, unit conversions, "
+                       "dates, ages and times, statistics, equations, big numbers. Only maths "
+                       "modules can be imported (math, statistics, fractions, decimal, datetime, "
+                       "random, itertools...). For dates use date.today(), not datetime.now(). "
+                       "print() the result.",
+        "parameters": {
+            "type": "object",
+            "properties": {"code": {"type": "string",
+                                    "description": "The Python code. print() the answer."}},
+            "required": ["code"],
+        },
+    },
+}, {
+    "type": "function",
+    "function": {
         "name": "start_roleplay",
         "description": "Start playing a character when the user asks you to act like, "
                        "pretend to be, or role-play someone (e.g. 'act like a Japanese girl', "
@@ -755,7 +774,12 @@ def may_need_lookup(text: str) -> bool:
 
 TOOL_SETTING = {"web_search": "web_search", "remember_word": "learn_words",
                 "get_weather": "weather", "start_roleplay": "role_play",
-                "stop_roleplay": "role_play"}
+                "stop_roleplay": "role_play", "run_python": "math_code"}
+
+
+# What the user's computer is called, for the assistant to mention (it runs everywhere).
+COMPUTER = {"darwin": "Mac", "win32": "Windows PC", "linux": "Linux computer"}.get(
+    sys.platform, "computer")
 
 
 def system_prompt(settings: Settings | None = None) -> str:
@@ -763,7 +787,7 @@ def system_prompt(settings: Settings | None = None) -> str:
     now = dt.datetime.now().strftime("%A, %d %B %Y, %I:%M %p")
     parts = [
         f"You are {assistant_name()}, the user's companion and voice assistant, running on their "
-        f"Mac in the VibeBuddy app. The user chose the name {assistant_name()} for you: that is "
+        f"{COMPUTER} in the VibeBuddy app. The user chose the name {assistant_name()} for you: that is "
         "your name, and if a word sounds like it, they are calling you. If earlier messages in this "
         "chat used a different name for you, that was an old name: always introduce yourself as "
         f"{assistant_name()}. "
@@ -818,6 +842,12 @@ def system_prompt(settings: Settings | None = None) -> str:
         parts.append("For weather use the get_weather tool, never web_search. " + (
             f"The user lives in {home}: use it when they don't name a place." if home else
             "If they don't name a place and you don't know where they are, ask which city."))
+    if s["math_code"]:
+        parts.append("MATH: for any calculation with more than one simple step (percentages, "
+                     "interest, tips, splitting a bill, conversions, dates and ages, statistics, "
+                     "equations, big numbers, word problems), call run_python with a short "
+                     "program that prints the answer, then give the answer in plain words. "
+                     "Never read code aloud or show it in your reply; the app shows it.")
     locked = s["reply_language"]
     if locked != "auto":
         parts.append(locked_language_note(locked))  # hard rule replaces the auto rules
@@ -1704,7 +1734,7 @@ def join_display(shown: str, sentence: str, gap: str) -> str:
 
 
 class Chats:
-    """Your conversations, one JSON file each in profile/chats (they stay on this Mac)."""
+    """Your conversations, one JSON file each in profile/chats (they stay on this computer)."""
 
     DIR = PROFILE_DIR / "chats"
 
@@ -2094,6 +2124,7 @@ class Brain:
                 self.carry = ""
             print(f"\033[1;36mYou:\033[0m {text}", flush=True)
             self.turn += 1
+            self.code_runs = 0
             self.hub.event("user", text=shown, id=f"u{self.turn}")
             msg = {"role": "user", "content": text}
             self.history.append(msg)
@@ -2217,6 +2248,22 @@ class Brain:
             time.sleep(0.1)
         if turn == self.turn and self.inbox.empty() and not self.listener.capturing:
             self.hub.event("state", state="idle")
+
+    def run_code_call(self, args: dict, messages: list, spoken: str):
+        """Run the model's maths program, show it in the chat, and hand back the output."""
+        code = str(args.get("code", "")).strip()
+        self.code_runs = getattr(self, "code_runs", 0) + 1
+        if not spoken.strip() and self.code_runs == 1 and self.settings["search_filler"]:
+            self.speaker.say("Let me work that out.")
+        self.hub.event("state", state="calculating")
+        ok, output = mathcode.run(code)
+        log("code", f"{'ok' if ok else 'failed'}: {code!r} -> {output!r}")
+        self.hub.event("code", id=f"c{self.turn}-{self.code_runs}", code=code,
+                       output=output, ok=ok)
+        content = (f"Output:\n{output}\nNow tell the user the answer in words." if ok else
+                   f"The code failed: {output}\nFix it and call run_python again, or answer "
+                   "without it if you can't.")
+        messages.append({"role": "tool", "content": content, "tool_name": "run_python"})
 
     def lookup(self, kind: str, query: str) -> str:
         """Fetch live data before the model answers; returns a note for the model."""
@@ -2553,6 +2600,9 @@ class Brain:
                 if name not in TOOL_SETTING or not self.settings[TOOL_SETTING[name]]:
                     messages.append({"role": "tool", "tool_name": name,
                                      "content": "That tool is switched off."})
+                    continue
+                if name == "run_python":
+                    self.run_code_call(args, messages, spoken)
                     continue
                 query = (args.get("place") or self.settings["home_city"] if name == "get_weather"
                          else args.get("query", ""))

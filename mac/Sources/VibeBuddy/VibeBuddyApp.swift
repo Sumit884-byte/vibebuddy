@@ -43,6 +43,7 @@ struct VibeBuddyApp: App {
     case "transcribing": return "Got it…"
     case "thinking": return "Thinking…"
     case "searching": return "Searching the web…"
+    case "calculating": return "Working it out…"
     case "speaking": return "Speaking"
     default: return "Listening"
     }
@@ -57,7 +58,7 @@ struct MenuBarIcon: View {
             switch s.state {
             case "speaking": return "waveform.circle.fill"
             case "listening", "transcribing": return "waveform.circle"
-            case "thinking", "searching": return "ellipsis.circle"
+            case "thinking", "searching", "calculating": return "ellipsis.circle"
             default: return "waveform"
             }
         }()

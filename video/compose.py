@@ -283,7 +283,7 @@ CLIPS = [
         (21.1, 30.0, "play", None)],
      [(0, "type"), (6.0, "chat")]),
 ]
-INTRO_NARR = "Meet VibeBuddy: a voice buddy that lives on your Mac. It listens, thinks, and talks back, and the AI runs right on your Mac."
+INTRO_NARR = "Meet VibeBuddy: a voice buddy that lives on your computer, on Mac, Windows, or Linux. It listens, thinks, and talks back, and the AI runs right on your machine."
 OUTRO_NARR = "VibeBuddy. Private, expressive, and yours. It's open source, so grab it on GitHub."
 GAP = 0.35  # breathing room after a narration line
 
@@ -362,7 +362,7 @@ def render_frame(item):
     if item[0] == "intro":
         _, path, t, cap = item
         img = title_card(path, t, [("VibeBuddy", 120, "ExtraBold", 380, 0.6),
-                                   ("Your voice buddy that lives on your Mac", 40, "Medium", 530, 1.6)])
+                                   ("Your voice buddy for Mac, Windows and Linux", 40, "Medium", 530, 1.6)])
         overlay(img, None, cap)
         return img.tobytes()
     if item[0] == "outro":

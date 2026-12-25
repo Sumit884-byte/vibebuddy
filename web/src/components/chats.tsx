@@ -41,7 +41,7 @@ export function ChatsPanel({ r }: { r: Buddy }) {
           <SheetDescription>
             {r.profile.settings.remember_chat === false
               ? "“Remember our conversations” is off: new chats aren't saved."
-              : "Every conversation is saved on this Mac. Open one to pick up where you left off."}
+              : "Every conversation is saved on this computer. Open one to pick up where you left off."}
           </SheetDescription>
         </SheetHeader>
 
