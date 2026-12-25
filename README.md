@@ -4,12 +4,19 @@ A voice assistant that runs on your own computer: macOS, Windows or Linux. You n
 
 ![VibeBuddy: the voice orb, with a chat showing a live weather lookup and a thought-through answer](docs/screenshots/chat.png)
 
-```
-mic (echo-cancelled, in the app window) ──► vibebuddy.py
-   VAD → voice check (sherpa-onnx) → Whisper turbo (re-check: large-v3) → Ollama qwen3:8b
-   (Whisper runs on MLX on Apple Silicon, and on faster-whisper on Windows, Linux and Intel Macs)
-   (+ web_search, get_weather, remember_word) → Chatterbox (laughs, moods; Apple Silicon) or Kokoro TTS
-speakers ◄─────────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    mic["🎙️ Mic<br/>16 kHz, echo-cancelled<br/>(app window)"] -- WebSocket --> vad
+    subgraph engine["vibebuddy.py (aiohttp, on your computer)"]
+        vad["WebRTC VAD<br/>+ Silero VAD"] --> sid["Speaker ID<br/>(sherpa-onnx)"]
+        sid --> asr["Whisper turbo<br/>MLX on Apple Silicon,<br/>faster-whisper elsewhere"]
+        asr -. "misheard? re-check" .-> big["Whisper large-v3"]
+        big -.-> llm
+        asr --> llm["Ollama qwen3:8b"]
+        llm <--> tools["Tools: mathcode.py (sandboxed maths),<br/>search.py (web search), Open-Meteo (weather),<br/>remember_word"]
+        llm --> tts["Chatterbox (laughs, moods; Apple Silicon)<br/>or Kokoro TTS"]
+    end
+    tts -- "streamed, sentence by sentence" --> spk["🔊 Speakers"]
 ```
 
 Everything runs on your computer except web search (Yahoo, Bing, Google and others through `ddgs`) and weather (Open-Meteo, no key needed).
@@ -106,6 +113,26 @@ Other settings and behaviour:
 - **Reply language** (picker in the header): *Auto* matches whatever you speak. *Always English*, *Always Hindi*, *Always Hinglish* and others are hard rules, checked sentence by sentence, and a reply in the wrong language is regenerated.
 - **Settings → Sound**: voice and accent (Indian, American, British, Japanese, Chinese, Spanish, French, Italian or Brazilian, male or female; British voices use British pronunciation), speaking speed, and how long a pause ends your turn.
 - **Settings → You**: teach your voice (read 3 sentences), your word list, and re-check stats.
+
+### Planned / optional integrations
+
+These aren't built yet. They're how VibeBuddy could reach beyond the app window without moving the AI off your computer.
+
+**Alexa.** An Alexa Hosted Skill would catch everything you say after its invocation name with an `AMAZON.SearchQuery` slot, and forward it through an ngrok or Cloudflare Tunnel (protected with Basic Auth) to a `POST /query` endpoint on the local aiohttp server. Alexa drops a skill that doesn't answer within 8 seconds, so VibeBuddy gets a 5-second budget. That leaves time for the tunnel and for Alexa to speak. If the answer isn't ready by then, the skill says so instead of going silent.
+
+```mermaid
+flowchart LR
+    you["🗣️ “Alexa, ask Buddy …”"] --> echo["Echo device"]
+    echo --> skill["Alexa Hosted Skill<br/>AMAZON.SearchQuery slot"]
+    skill -- "HTTPS + Basic Auth" --> tunnel["ngrok / Cloudflare Tunnel"]
+    tunnel --> query["Local aiohttp endpoint<br/>POST /query"]
+    query --> brain["VibeBuddy: a text turn<br/>qwen3:8b + tools"]
+    brain -- "answer within a 5 s budget<br/>(Alexa's limit is 8 s)" --> skill
+    skill --> echo
+    brain -. "local-only device actions" .-> matter["Matter bridge<br/>(lights, plugs on your network)"]
+```
+
+**Smart-home devices.** For actions like “turn off the lights”, a Matter bridge on your home network would let VibeBuddy control devices directly, so those commands never go through a cloud service.
 
 ## Your data
 
