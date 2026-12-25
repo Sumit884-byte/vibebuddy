@@ -239,16 +239,17 @@ def synth_lines(lines, voice="am_michael", speed=1.0, lang="en-us"):
 
 # ---------------------------------------------------------------- storyboard
 # Each clip: scene name, chapter chip, segments, camera keys (scene-relative seconds).
-# Segment: (start, end, mode, narration) with mode 'play' (1x, app voice) or 'fast'
-# (fast-forwarded to fit the narration, app voice muted).
+# Segment: (start, end, mode, narration) with mode 'play' (1x, app voice), 'fast'
+# (fast-forwarded to fit the narration, app voice muted) or 'show' (silent fast-forward;
+# the text, if any, is a caption that isn't spoken).
 CLIPS = [
     ("s1_talk", ("1", "Just talk"), [
         (1.6, 5.6, "fast", "Talk to it, or type."),
         (5.6, 9.7, "play", None),
         (19.6, 33.0, "fast", "Short questions get short answers; bigger ones, a full formatted explanation."),
         (33.0, 36.7, "play", None),
-        (36.7, 40.3, "fast", None),
-        (40.3, 44.8, "play", None)],
+        (36.7, 44.8, "show", None),
+        (44.7, 44.8, "show", None)],
      [(0, "type"), (5.0, "chat"), (19.6, "type"), (24.0, "chat"), (40.0, "chat_mid")]),
     ("s2_think", ("2", "Thinks deeply"), [
         (1.6, 12.0, "fast", "Tricky questions? It thinks first."),
@@ -258,19 +259,23 @@ CLIPS = [
      [(0, "type"), (8.0, "chat"), (31.0, "chat")]),
     ("s9e_bill", ("3", "Math with code"), [
         (1.6, 41.7, "fast", "For sums, tips and bill splits, it writes Python, runs it in a locked-down sandbox, and shows the code and exact result."),
-        (41.7, 47.2, "play", None)],
+        (41.7, 50.0, "show", None),
+        (49.9, 50.0, "show", None)],
      [(0, "type"), (8.0, "chat"), (30.0, "chat_mid")]),
     ("s9f_fd", ("3", "Math with code"), [
         (0.9, 46.6, "fast", "Interest, loans, dates and statistics too: calculated, never guessed."),
-        (46.6, 58.5, "play", None)],
+        (46.6, 60.0, "show", None),
+        (59.9, 60.0, "show", None)],
      [(0, "chat_mid"), (6.0, "chat_mid"), (44.0, "chat_low")]),
     ("s3_search", ("4", "Live answers"), [
         (1.6, 22.6, "fast", "Weather comes from a live forecast."),
-        (22.6, 29.0, "play", None)],
+        (22.6, 30.0, "show", None),
+        (29.9, 30.0, "show", None)],
      [(0, "type"), (6.5, "chat"), (22.0, "chat_mid")]),
     ("s3b_web", ("4", "Live answers"), [
         (1.6, 20.1, "fast", "For anything current, it asks several search engines, reads the top pages, and shows its sources."),
-        (20.1, 30.2, "play", None)],
+        (20.1, 32.0, "show", None),
+        (31.9, 32.0, "show", None)],
      [(0, "type"), (6.0, "chat"), (19.0, "chat_mid")]),
     ("s4b_feel", ("5", "Real feelings"), [
         (1.6, 10.6, "fast", "Its voice laughs, sighs and reacts."),
@@ -298,9 +303,9 @@ CLIPS = [
         (21.1, 30.0, "play", None)],
      [(0, "type"), (6.0, "chat")]),
     ("s10b_tour", ("10", "Make it yours"), [
-        (0.5, 10.8, "fast", "Every feature has a switch: personality, expressive voice, role-play, thinking, maths, search. Settings stay on your computer."),
-        (10.8, 19.9, "fast", "Choose voice, accent and speed; teach it your voice to ignore the TV; add names to spell right."),
-        (19.9, 25.0, "fast", "Every chat is saved, to pick up later.")],
+        (0.5, 10.8, "show", "Every feature has a switch. Settings stay on your computer."),
+        (10.8, 19.9, "show", "Voice, accent, speed, your own voice, and words it should know."),
+        (19.9, 25.0, "show", "Every chat is saved.")],
      [(0, "full"), (1.5, "sheet"), (6.0, "sheet_low"), (10.8, "sheet"), (19.9, "sheet")]),
 ]
 INTRO_NARR = "VibeBuddy: a voice buddy for Mac, Windows and Linux. It listens, thinks and talks back, with the AI running on your machine."
@@ -311,7 +316,8 @@ GAP = 0.15  # breathing room after a narration line
 def build():
     for name, *_ in CLIPS:
         SCENES[name] = scene_frames(name)
-    narr = synth_lines([INTRO_NARR, OUTRO_NARR] + [s[3] for c in CLIPS for s in c[2] if s[3]])
+    narr = synth_lines([INTRO_NARR, OUTRO_NARR] +
+                       [s[3] for c in CLIPS for s in c[2] if s[3] and s[2] == "fast"])
     plays, _ = load_tape()
 
     timeline = []      # per video frame: ("intro"/"outro", t) or (scene, src_abs, cam, chip, caption)
@@ -337,6 +343,9 @@ def build():
         for (a, b, mode, line) in segs:
             if mode == "play":
                 dur, speed = b - a, 1.0
+            elif mode == "show":  # silent: quick, but long enough to read the caption
+                dur = max((b - a) / 5, 1.2, len(line.split()) / 3.2 + 0.6 if line else 0)
+                speed = (b - a) / dur
             elif not line:  # a silent wait: just skip through it
                 speed = 8.0
                 dur = (b - a) / speed
@@ -362,7 +371,7 @@ def build():
             for j in range(n):
                 tvid = tv + j / FPS
                 src = s0 + a + (j / FPS) * sp
-                nd = len(narr[line]) / SR if line else 0
+                nd = len(narr[line]) / SR if line and mode == "fast" else dur
                 cap = line if (line and tvid - tv - 0.15 <= nd) else None
                 alpha = min(1.0, (tvid - clip_start) / 0.4)
                 timeline.append((name, frame_at(name, src), camera_at(keys, tvid), chip, cap, alpha))
