@@ -4,20 +4,7 @@ A voice assistant that runs on your own computer: macOS, Windows or Linux. You n
 
 ![VibeBuddy: the voice orb, with a chat showing a live weather lookup and a thought-through answer](docs/screenshots/chat.png)
 
-```mermaid
-flowchart LR
-    mic["🎙️ Mic<br/>16 kHz, echo-cancelled<br/>(app window)"] -- WebSocket --> vad
-    subgraph engine["vibebuddy.py (aiohttp, on your computer)"]
-        vad["WebRTC VAD<br/>+ Silero VAD"] --> sid["Speaker ID<br/>(sherpa-onnx)"]
-        sid --> asr["Whisper turbo<br/>MLX on Apple Silicon,<br/>faster-whisper elsewhere"]
-        asr -. "misheard? re-check" .-> big["Whisper large-v3"]
-        big -.-> llm
-        asr --> llm["Ollama qwen3:8b"]
-        llm <--> tools["Tools: mathcode.py (sandboxed maths),<br/>search.py (web search), Open-Meteo (weather),<br/>remember_word"]
-        llm --> tts["Chatterbox (laughs, moods; Apple Silicon)<br/>or Kokoro TTS"]
-    end
-    tts -- "streamed, sentence by sentence" --> spk["🔊 Speakers"]
-```
+![VibeBuddy architecture: mic, speech detection, speaker ID, Whisper, Qwen3 8B with tools, voice, speakers; only web search and weather go online](docs/architecture.png)
 
 Everything runs on your computer except web search (Yahoo, Bing, Google and others through `ddgs`) and weather (Open-Meteo, no key needed).
 
