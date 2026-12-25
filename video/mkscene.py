@@ -4,7 +4,7 @@ name, steps = sys.argv[1], json.loads(sys.argv[2])
 js = f"""
 const SCENE = {json.dumps(name)};
 let tab = (await listBrowserTabs()).find(t => (t.url || '').startsWith('http://localhost:8799'));
-if (tab) await attachBrowserTab(tab.targetId); else await openTab('http://localhost:8799', {{ waitUntil: 'domcontentloaded' }});
+if (tab) {{ await attachBrowserTab(tab.targetId); await page.reload({{ waitUntil: 'domcontentloaded' }}); }} else await openTab('http://localhost:8799', {{ waitUntil: 'domcontentloaded' }});
 await page.emulate({{ viewport: {{ width: 1600, height: 1000 }}, deviceScaleFactor: 1.5 }});
 await sleep(800);
 const dir = './artifacts/frames/' + SCENE;

@@ -734,6 +734,8 @@ def needs_thinking(text: str, settings: Settings) -> bool:
         return False
     word_problem = (len(re.findall(r"\d+", text)) >= 2
                     and re.search(r"\b(if|when|how|what|which|kitna|kitne|kab)\b", text, re.I))
+    if word_problem and settings["math_code"]:
+        word_problem = False  # sums and word problems go to run_python: faster and exact
     return bool(THINK_ASK.search(text) or HARD_ASK.search(text) or word_problem
                 or len(text.split()) >= 25)  # a long, detailed question deserves thought
 
@@ -2423,7 +2425,10 @@ class Brain:
         think = needs_thinking(question, self.settings)
         if think:
             log("think", "reasoning before answering")
-            messages.append({"role": "system", "content": THINK_ANSWER_NOTE})
+            messages.append({"role": "system", "content": THINK_ANSWER_NOTE + (
+                " If the answer needs any calculation, call run_python for the exact numbers "
+                "first; don't do the arithmetic in your head." if self.settings["math_code"]
+                else "")})
         thought_id = f"t{self.turn}"
         thoughts = ""
         said_thinking = False
@@ -2702,7 +2707,8 @@ def make_app(hub: Hub, brain: Brain, listener: Listener, speaker: Speaker) -> we
         return ws
 
     async def index(_request):
-        return web.FileResponse(WEB_DIST / "index.html")
+        # Never cache the page itself, or an update keeps showing the old interface.
+        return web.FileResponse(WEB_DIST / "index.html", headers={"Cache-Control": "no-cache"})
 
     app = web.Application()
     app.router.add_get("/ws", ws_handler)
