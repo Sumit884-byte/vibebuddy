@@ -266,6 +266,7 @@ class Settings:
         "clean_hearing": True,       # Silero VAD: only real speech starts a turn
         "close_talk": True,          # ignore distant voices: chatter, TV, people nearby
         "recheck_misheard": True,    # re-listen with the accurate model when misheard
+        "ai_cleanup": True,          # the AI tidies what Whisper heard: sound-alikes, fillers
         "auto_upgrade": True,        # use the accurate model where she keeps mishearing
         # sound
         "voice": "hf_alpha",
@@ -765,6 +766,40 @@ REWRITE_PROMPT = (
     "3. Words like 'your'/'you' may be misheard 'a'/'the'; the user is asking the assistant "
     "({name}) to find things, not about the assistant itself, unless they clearly ask about it.\n"
     "Reply with only the rewritten question.")
+
+CLEANUP_PROMPT = (
+    "You correct speech-recognition transcripts. The user is talking to a voice assistant "
+    "called {name}. Fix ONLY recognition mistakes:\n"
+    "- a word swapped for one that SOUNDS similar but doesn't fit the conversation (repo->depot, "
+    "Python->pylon, weather->whether, or {name} heard as a similar word): put "
+    "back the word they meant;\n"
+    "- fillers and stutters (um, uh, you know, repeated words), and punctuation.\n"
+    "Keep everything else exactly: their wording, meaning, slang, and language or script "
+    "(Hindi, Hinglish and Devanagari stay as they are; never translate). If it already "
+    "looks right, return it unchanged. Never answer it, explain, or add anything.\n"
+    "Reply with only the corrected transcript.")
+
+
+def cleanup_prompt() -> str:
+    return CLEANUP_PROMPT.format(name=assistant_name())
+
+
+def strip_fillers(text: str) -> str:
+    """Drop um/uh/erm and say-it-twice stutters ("in in" -> "in")."""
+    text = re.sub(r"(?i)(^|[\s,])(?:u+m+|u+h+|e+r+m+|h+m+)(?=[\s,.!?]|$)[,]?", r"\1", text)
+    text = re.sub(r"(?i)\b(?!(?:had|that)\b)(\w+)(\s+\1\b)+", r"\1", text)  # "had had" is real
+    text = re.sub(r"\s{2,}", " ", text).strip(" ,")
+    return text[:1].upper() + text[1:] if text else text
+
+
+def plausible_cleanup(raw: str, out: str) -> bool:
+    """The cleaned transcript should still be the same message, not an answer to it."""
+    a, b = raw.split(), out.split()
+    if not b or len(b) > len(a) * 1.4 + 3 or len(b) < len(a) * 0.5:
+        return False
+    same = len({w.lower().strip(".,!?") for w in a} & {w.lower().strip(".,!?") for w in b})
+    return same >= min(len(set(a)), len(set(b))) * 0.5
+
 
 # Words that hint a message may need a live lookup. Then it's worth rewriting it with the
 # conversation first ("which is trending today?" -> "trending GitHub repositories today").
@@ -1996,6 +2031,32 @@ class Brain:
             log("lookup", f"couldn't rewrite the question: {e}")
             return text
 
+    def cleanup(self, text: str) -> str:
+        """Ask the model to fix what Whisper got wrong, using the conversation for context:
+        sound-alike words, fillers, punctuation. Keeps the raw text if the result looks off."""
+        if not self.settings["ai_cleanup"] or len(text.split()) < 2:
+            return text
+        recent = [m for m in self.history if m["role"] in ("user", "assistant")][-4:]
+        convo = "\n".join(f"{m['role']}: {m['content'][:300]}" for m in recent) or "(none yet)"
+        started = time.monotonic()
+        try:
+            r = self.client.chat(model=self.llm, think=False, keep_alive="30m", options={
+                "temperature": 0, "num_predict": len(text.split()) * 3 + 20}, messages=[
+                {"role": "system", "content": cleanup_prompt()},
+                {"role": "user", "content": f"Conversation so far:\n{convo}\n\n"
+                                            f"Transcript to correct: {text}"}])
+            out = r.message.content.strip().strip('"').split("\n")[0].strip()
+            out = strip_fillers(out) or out
+        except Exception as e:
+            log("hearing", f"couldn't clean up the transcript: {e}")
+            return text
+        if not plausible_cleanup(text, out):
+            log("hearing", f"kept {text!r}; the cleanup {out!r} looked like a different message")
+            return text
+        if out != text:
+            log("hearing", f"cleaned up {text!r} -> {out!r} ({time.monotonic() - started:.1f}s)")
+        return out
+
     def profile_event(self) -> None:
         self.hub.event("profile", voice=self.voice.enrolled, words=self.words.items,
                        enrolling=self.voice.enrolling is not None,
@@ -2129,6 +2190,9 @@ class Brain:
                     self.hub.event("state", state="idle")
                     continue
                 self.listener.learn_level(info)
+                text = self.cleanup(text)
+            elif kind == "heard":  # you talked over the assistant: still a raw transcript
+                text = self.cleanup(payload)
             else:
                 text = payload
             audio = payload if kind == "audio" else info.get("audio")

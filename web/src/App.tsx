@@ -138,7 +138,9 @@ function Inline({ text }: { text: string }) {
 /** An assistant reply: paragraphs, "- " bullet lists and **bold**. */
 function Formatted({ text }: { text: string }) {
   const blocks: ({ kind: "p"; lines: string[] } | { kind: "ul"; items: string[] })[] = []
-  for (const para of text.split(/\n{2,}/)) {
+  // The model sometimes runs bullets together: "one at a time. - **Be consistent**…".
+  const fixed = text.replace(/([.!?:])[ \t]+[-•][ \t]+(?=\*\*|[A-Z])/g, "$1\n- ")
+  for (const para of fixed.split(/\n{2,}/)) {
     let paragraph: { kind: "p"; lines: string[] } | null = null
     for (const line of para.split("\n").map((l) => l.trim()).filter(Boolean)) {
       const bullet = line.match(/^[-*•]\s+(.*)/)

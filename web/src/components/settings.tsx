@@ -67,6 +67,7 @@ const GROUPS: { title: string; toggles: Toggle[] }[] = [
       { key: "clean_hearing", label: "Ignore background noise", hint: "A neural speech detector (Silero VAD) so fans, traffic and TV hiss don't start a turn." },
       { key: "close_talk", label: "Ignore distant voices", hint: "Skip chatter, the TV and people across the room: only voices close to the mic count." },
       { key: "ignore_noise", label: "Ignore yawns and noises", hint: "Skip sighs, coughs, laughs and sounds Whisper turns into made-up sentences." },
+      { key: "ai_cleanup", label: "AI cleanup of what it heard", hint: "The AI fixes sound-alike words, ums and punctuation in Whisper’s transcript, using the conversation." },
       { key: "recheck_misheard", label: "Re-check when misheard", hint: "Repeat yourself or say “you misheard” to re-listen with the accurate model." },
       { key: "auto_upgrade", label: "Upgrade hearing automatically", hint: "Use the accurate model for a language after 3 mistakes in it.", needs: "recheck_misheard" },
     ],

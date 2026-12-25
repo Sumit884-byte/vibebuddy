@@ -1,5 +1,16 @@
 # VibeBuddy
 
+<p align="center">
+  <img src="scripts/icon.png" width="120" alt="VibeBuddy logo: a glowing orb">
+</p>
+
+<p align="center">
+  <a href="#macos"><img alt="Install on macOS" src="https://img.shields.io/badge/macOS-Install-8b5cf6?style=for-the-badge&logo=apple&logoColor=white"></a>
+  <a href="#windows"><img alt="Install on Windows" src="https://img.shields.io/badge/Windows-Install-0078D4?style=for-the-badge&logo=data:image/svg%2bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDMuNCA5LjggMnY5LjVIMHpNMTEgMS44IDI0IDB2MTEuNEgxMXpNMCAxMi42aDkuOFYyMkwwIDIwLjZ6TTExIDEyLjZoMTNWMjRsLTEzLTEuOHoiLz48L3N2Zz4="></a>
+  <a href="#linux"><img alt="Install on Linux" src="https://img.shields.io/badge/Linux-Install-f59e0b?style=for-the-badge&logo=linux&logoColor=white"></a>
+  <a href="https://github.com/Sumit884-byte/vibebuddy/archive/refs/heads/main.zip"><img alt="Download the source as a zip" src="https://img.shields.io/badge/Source-.zip-334155?style=for-the-badge&logo=github&logoColor=white"></a>
+</p>
+
 A voice assistant that runs on your own computer: macOS, Windows or Linux. You name it whatever you like. It's always listening, so you just talk, and you can talk over it at any time. It speaks Hindi, Hinglish, English and other languages, learns your voice and your words, and can search the web. It comes as a desktop app with a shadcn/ui + Magic UI interface.
 
 ![VibeBuddy: the voice orb, with a chat showing a live weather lookup and a thought-through answer](docs/screenshots/chat.png)
@@ -22,7 +33,7 @@ For hard questions it reasons first. You can open the reasoning to see how it go
 
 You need [uv](https://docs.astral.sh/uv/), [Node.js](https://nodejs.org) 20+ and [Ollama](https://ollama.com) with the model pulled (`ollama pull qwen3:8b`). The speech models download on first start.
 
-**Windows**
+### Windows
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1   # add -Desktop for a desktop shortcut too
@@ -30,7 +41,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1   # add -De
 
 It installs everything and adds **VibeBuddy** to the Start Menu. It opens in its own Edge window (Chrome works too). Allow the microphone the first time. An NVIDIA GPU makes hearing faster, but the CPU works. Logs go to `%LOCALAPPDATA%\VibeBuddy\Logs`.
 
-**Linux**
+### Linux
 
 ```sh
 ./scripts/install_linux.sh
@@ -40,7 +51,9 @@ It installs everything and adds **VibeBuddy** to your app menu. It opens in its 
 
 On both, closing the window stops VibeBuddy. You can also run it with `uv run app.py`.
 
-**Native Mac app (recommended on Mac)**
+### macOS
+
+The native Mac app is recommended:
 
 ```sh
 ./scripts/make_native_app.sh --install   # builds the SwiftUI app in mac/ and installs it to /Applications
@@ -48,7 +61,7 @@ On both, closing the window stops VibeBuddy. You can also run it with `uv run ap
 
 A native Swift app that shows the same interface as the browser version, so it looks identical. It adds a menu-bar icon (it keeps listening when you close the window), a global mute shortcut (⌃⌥Space), and Start at Login. It starts the Python engine (`vibebuddy.py`) itself, so features, settings and chats are shared with the web UI. It needs only the Xcode Command Line Tools to build. Ollama must be running; allow microphone access when macOS asks.
 
-**Web-view Mac app**
+#### Web-view Mac app
 
 ```sh
 ./scripts/make_mac_app.sh --install      # the older window around the web UI
@@ -56,7 +69,7 @@ A native Swift app that shows the same interface as the browser version, so it l
 
 Both apps run this folder in place, so Python changes apply the next time you open them. Rebuild the native app after changing `mac/`, or if you move the folder. Logs go to `~/Library/Logs/VibeBuddy/server.log`.
 
-**In a browser**
+### In a browser
 
 ```sh
 uv run vibebuddy.py        # opens http://localhost:8765
