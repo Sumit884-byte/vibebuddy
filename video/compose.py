@@ -426,7 +426,16 @@ def mix_audio(audio, total):
     def norm(x, rms):
         r = np.sqrt(np.mean(x[np.abs(x) > 0.005] ** 2)) if np.any(np.abs(x) > 0.005) else 1
         return x * (rms / r)
-    return np.clip(norm(app, 0.08) + norm(nar, 0.085), -0.98, 0.98)
+    voice = norm(app, 0.08) + norm(nar, 0.085)
+    # soft background music: quiet under speech, a little louder in the silent stretches
+    from music import make as make_music
+    bed = np.zeros(n, np.float32)
+    m = make_music(total, SR)
+    bed[:len(m)] = m
+    talking = np.convolve((np.abs(voice) > 0.01).astype(np.float32), np.ones(SR // 2) / (SR // 2), "same")
+    talking = np.convolve(np.clip(talking * 4, 0, 1), np.ones(SR // 2) / (SR // 2), "same")  # smooth
+    bed = norm(bed, 1.0) * (0.032 - 0.022 * talking)  # about -30 dBFS alone, -40 under voice
+    return np.clip(voice + bed, -0.98, 0.98)
 
 
 def main():
