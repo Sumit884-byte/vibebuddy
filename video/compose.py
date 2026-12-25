@@ -434,7 +434,7 @@ def mix_audio(audio, total):
     bed[:len(m)] = m
     talking = np.convolve((np.abs(voice) > 0.01).astype(np.float32), np.ones(SR // 2) / (SR // 2), "same")
     talking = np.convolve(np.clip(talking * 4, 0, 1), np.ones(SR // 2) / (SR // 2), "same")  # smooth
-    bed = norm(bed, 1.0) * (0.032 - 0.022 * talking)  # about -30 dBFS alone, -40 under voice
+    bed = norm(bed, 1.0) * (0.022 - 0.014 * talking)  # ~11 dB under speech alone, ~20 under it
     return np.clip(voice + bed, -0.98, 0.98)
 
 
@@ -452,9 +452,20 @@ def main():
                 f"{HERE}/preview/{i // FPS:04d}.jpg", quality=80)
         print("preview written")
         return
+    # Two-pass loudness normalisation: one gain for the whole mix, so the music
+    # stays as soft as it was mixed (one-pass loudnorm would lift the quiet stretches).
+    import json, re
+    probe = subprocess.run(["ffmpeg", "-hide_banner", "-i", wav, "-af",
+                            "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
+                           capture_output=True, text=True).stderr
+    m = json.loads(re.search(r"\{[^{}]*\}", probe[probe.rfind("Parsed_loudnorm"):]).group(0))
+    # loudnorm falls back to dynamic mode when peaks would clip, so use a fixed gain to
+    # -16 LUFS and a limiter for the peaks instead.
+    gain = -16.0 - float(m["input_i"])
+    norm_af = f"volume={gain:.2f}dB,alimiter=limit=0.75:attack=5:release=50:level=false"
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{CW}x{CH}", "-r", str(FPS), "-i", "-", "-i", wav,
-           "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", "-c:v", "libx264", "-preset", "medium",
+           "-af", norm_af, "-c:v", "libx264", "-preset", "medium",
            "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
            "-shortest", "-movflags", "+faststart", OUT]
     ff = subprocess.Popen(cmd, stdin=subprocess.PIPE)
