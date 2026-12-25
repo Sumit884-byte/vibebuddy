@@ -2178,12 +2178,15 @@ class Brain:
         self.listener.interrupted.set()
         self.speaker.interrupt()
         # If the reply was already fully written, mark it as cut off.
+        log("interrupt", f"stop: speaking={was_speaking} busy={self.speaker.busy}")
         if was_speaking and not self.speaker.busy and self.history \
                 and self.history[-1]["role"] == "assistant" \
                 and not self.history[-1].get("interrupted"):
             last = self.history[-1]
             last["interrupted"] = True
             heard, missed = self.split_heard()
+            log("interrupt", f"cut off after it finished writing: heard {len(heard)} chars, "
+                f"missed {len(missed)}")
             if heard and missed:  # cut it back to what you heard
                 last["content"], last["missed"] = heard, missed
                 self.hub.event("assistant", id=self.reply_id, text=heard, interrupted=True)
@@ -2498,6 +2501,11 @@ class Brain:
                 self.hub.event("state", state="speaking")
 
             if not tool_calls:
+                if cut_off:
+                    log("interrupt", f"after a cut-off: kind="
+                        f"{interruption_kind(recent[-2].get('missed', ''), last_user)!r}, "
+                        f"same topic={follows_on(last_user, recent[:-1])}, "
+                        f"bridged={bool(BRIDGED.search(full))}")
                 if (cut_off and spoken.strip() and not interrupted.is_set()
                         and interruption_kind(recent[-2].get("missed", ""), last_user) == "mix"
                         and not BRIDGED.search(full)
