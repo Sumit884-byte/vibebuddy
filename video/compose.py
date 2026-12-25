@@ -308,7 +308,11 @@ CLIPS = [
         (19.9, 25.0, "show", "Every chat is saved.")],
      [(0, "full"), (1.5, "sheet"), (6.0, "sheet_low"), (10.8, "sheet"), (19.9, "sheet")]),
 ]
-INTRO_NARR = "VibeBuddy: a voice buddy for Mac, Windows and Linux. It listens, thinks and talks back, with the AI running on your machine."
+# The hook: why it exists, in one breath. Each pain point appears on screen as it's said.
+HOOK = [("Your voice goes to the cloud", "Most voice assistants send what you say to the cloud,"),
+        ("Flat, robotic replies", "answer in a flat voice,"),
+        ("You wait until it's done", "and make you wait until they finish."),]
+INTRO_NARR = "VibeBuddy is different: the AI runs on your own computer, it talks with real feeling, and you can cut in any time."
 OUTRO_NARR = "VibeBuddy: private, expressive, open source. Get it on GitHub."
 GAP = 0.15  # breathing room after a narration line
 
@@ -316,7 +320,7 @@ GAP = 0.15  # breathing room after a narration line
 def build():
     for name, *_ in CLIPS:
         SCENES[name] = scene_frames(name)
-    narr = synth_lines([INTRO_NARR, OUTRO_NARR] +
+    narr = synth_lines([INTRO_NARR, OUTRO_NARR] + [h[1] for h in HOOK] +
                        [s[3] for c in CLIPS for s in c[2] if s[3] and s[2] == "fast"])
     plays, _ = load_tape()
 
@@ -324,15 +328,26 @@ def build():
     audio = []         # (video_start_sec, samples, kind)
     t_video = 0.0
 
-    # intro: Gemini clip
+    # hook: the problem, one pain point per spoken phrase
+    t, shown = 0.3, []
+    for title, line in HOOK:
+        audio.append((t, narr[line], "narr"))
+        shown.append((title, t))
+        t += len(narr[line]) / SR + 0.05
+    hook_len = t + 0.5
+    for i in range(int(hook_len * FPS)):
+        timeline.append(("hook", i / FPS, [x for x in shown if x[1] <= i / FPS]))
+    t_video = hook_len
+
+    # intro: Gemini clip, with the answer
     intro = sorted(glob.glob(f"{HERE}/intro_frames/*.jpg"))
-    lead = 0.3
+    lead = 0.2
     intro_len = lead + len(narr[INTRO_NARR]) / SR + 0.2
-    audio.append((lead, narr[INTRO_NARR], "narr"))
+    audio.append((t_video + lead, narr[INTRO_NARR], "narr"))
     for i in range(int(intro_len * FPS)):
         timeline.append(("intro", intro[min(i, len(intro) - 1)], i / FPS,
                          INTRO_NARR if lead <= i / FPS <= lead + len(narr[INTRO_NARR]) / SR else None))
-    t_video = intro_len
+    t_video += intro_len
 
     for name, chip, segs, cams in CLIPS:
         ts, _ = SCENES[name]
@@ -388,7 +403,33 @@ def build():
     return timeline, audio
 
 
+def hook_frame(t, shown):
+    """Dark wallpaper; each pain point fades and rises in, crossed out in red."""
+    img = WALL.resize((CW, CH), Image.BILINEAR, box=(PAD, PAD, PAD + CW, PAD + CH))
+    img = Image.blend(img, Image.new("RGB", (CW, CH), (6, 5, 14)), 0.55)
+    ov = Image.new("RGBA", (CW, CH), (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
+    f0 = font("SemiBold", 34)
+    k = "Voice assistants today"
+    d.text((CW / 2 - d.textlength(k, font=f0) / 2, 330), k, font=f0, fill=(167, 139, 250, 255))
+    f = font("Bold", 64)
+    for j, (title, at) in enumerate(shown):
+        a = ease((t - at) / 0.35)
+        w = d.textlength(title, font=f)
+        x, y = CW / 2 - w / 2, 420 + j * 115 + (1 - a) * 16
+        d.text((x, y), title, font=f, fill=(245, 243, 255, int(255 * a)))
+        # the cross-out: a red line drawn across once the phrase has settled
+        s = ease((t - at - 0.5) / 0.4)
+        if s > 0:
+            d.line([(x - 10, y + 40), (x - 10 + (w + 20) * s, y + 40)], fill=(244, 63, 94, 230), width=7)
+    img.paste(ov, (0, 0), ov)
+    return img
+
+
 def render_frame(item):
+    if item[0] == "hook":
+        _, t, shown = item
+        return hook_frame(t, shown).tobytes()
     if item[0] == "intro":
         _, path, t, cap = item
         img = title_card(path, t, [("VibeBuddy", 120, "ExtraBold", 380, 0.1),
@@ -462,7 +503,7 @@ def main():
     # loudnorm falls back to dynamic mode when peaks would clip, so use a fixed gain to
     # -16 LUFS and a limiter for the peaks instead.
     gain = -16.0 - float(m["input_i"])
-    norm_af = f"volume={gain:.2f}dB,alimiter=limit=0.75:attack=5:release=50:level=false"
+    norm_af = f"volume={gain:.2f}dB,alimiter=limit=0.68:attack=5:release=50:level=false"
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{CW}x{CH}", "-r", str(FPS), "-i", "-", "-i", wav,
            "-af", norm_af, "-c:v", "libx264", "-preset", "medium",
