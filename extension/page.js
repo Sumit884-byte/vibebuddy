@@ -19,6 +19,18 @@
   let micOn = null
   let playAt = 0
   const voices = new Set()
+  const local = new WeakSet() // your own mic and camera tracks: never "the call"
+  // For troubleshooting from the console: window.__vibebuddyStats
+  const stats = (window.__vibebuddyStats = { remote: 0, via: {}, sent: [0, 0], level: [-100, -100], tracks: [] })
+
+  // Copies of your mic (Meet clones it and runs it through its own noise filter) are still
+  // your mic, not the call.
+  const clone = MediaStreamTrack.prototype.clone
+  MediaStreamTrack.prototype.clone = function () {
+    const copy = clone.call(this)
+    if (local.has(this)) local.add(copy)
+    return copy
+  }
 
   const post = (msg, transfer = []) =>
     window.postMessage({ vibebuddy: "page", ...msg }, location.origin, transfer)
@@ -61,6 +73,10 @@
         const v = sum / Math.max(1, b - a)
         out[i] = Math.max(-1, Math.min(1, v)) * 0x7fff
       }
+      let sq = 0
+      for (let i = 0; i < input.length; i++) sq += input[i] * input[i]
+      stats.level[channel] = Math.round(10 * Math.log10(sq / input.length + 1e-10))
+      stats.sent[channel] += 1
       post({ type: "pcm", ch: channel, data: out.buffer }, [out.buffer])
     }
     return proc
@@ -69,9 +85,14 @@
   // ---------------------------------------------------------------- the call's audio
 
   const heard = new WeakSet()
-  function addRemote(track) {
-    if (heard.has(track)) return
+  function addRemote(track, via) {
+    if (!track || track.kind !== "audio" || local.has(track) || heard.has(track)) return
+    // A mix made inside the page (Meet builds these with the node's constructor).
+    if (track.label === "MediaStreamAudioDestinationNode") return
     heard.add(track)
+    stats.tracks.push(`${via}: ${track.label || "(no label)"}`)
+    stats.remote += 1
+    stats.via[via] = (stats.via[via] || 0) + 1
     audio()
     // Chrome only lets a remote WebRTC track into Web Audio once it plays somewhere.
     const el = new Audio()
@@ -93,12 +114,66 @@
       constructor(...args) {
         super(...args)
         this.addEventListener("track", (e) => {
-          if (e.track.kind === "audio") addRemote(e.track)
+          addRemote(e.track, "peer")
         })
       }
     }
     window.RTCPeerConnection = PC
     if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = PC
+  }
+
+  if (window.MediaStreamTrackGenerator) {
+    const Gen = window.MediaStreamTrackGenerator
+    window.MediaStreamTrackGenerator = function (...args) {
+      const g = new Gen(...args)
+      local.add(g)
+      return g
+    }
+    window.MediaStreamTrackGenerator.prototype = Gen.prototype
+  }
+
+  // Meet may build its connection where the wrapper above can't see it (a hidden frame), but
+  // it still has to play the call somewhere: catch the audio there too.
+  const fromStream = (stream, via) => {
+    if (!stream || typeof stream.getAudioTracks !== "function") return
+    stream.getAudioTracks().forEach((t) => addRemote(t, via))
+    stream.addEventListener?.("addtrack", (e) => addRemote(e.track, via))
+  }
+  const srcObject = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "srcObject")
+  if (srcObject && srcObject.set) {
+    Object.defineProperty(HTMLMediaElement.prototype, "srcObject", {
+      ...srcObject,
+      set(value) {
+        srcObject.set.call(this, value)
+        try { fromStream(value, "element") } catch {}
+      },
+    })
+  }
+  for (const Ctx of [window.AudioContext, window.webkitAudioContext]) {
+    if (!Ctx) continue
+    const make = Ctx.prototype.createMediaStreamSource
+    if (make) {
+      Ctx.prototype.createMediaStreamSource = function (stream) {
+        try { fromStream(stream, "webaudio") } catch {}
+        return make.call(this, stream)
+      }
+    }
+    // Sound made inside the page (Meet's processed mic, our own mix) is never the call.
+    const makeDest = Ctx.prototype.createMediaStreamDestination
+    if (makeDest) {
+      Ctx.prototype.createMediaStreamDestination = function () {
+        const dest = makeDest.call(this)
+        dest.stream.getTracks().forEach((t) => local.add(t))
+        return dest
+      }
+    }
+    const makeTrack = Ctx.prototype.createMediaStreamTrackSource
+    if (makeTrack) {
+      Ctx.prototype.createMediaStreamTrackSource = function (track) {
+        try { addRemote(track, "webaudio") } catch {}
+        return makeTrack.call(this, track)
+      }
+    }
   }
 
   // ------------------------------------------------------------- your mic + its voice
@@ -108,13 +183,14 @@
   }
 
   function wrap(stream) {
-    audio()
     const real = stream.getAudioTracks()[0]
+    audio()
     const src = ctx.createMediaStreamSource(new MediaStream([real]))
     const dest = ctx.createMediaStreamDestination()
     src.connect(dest)
     botBus.connect(dest)
     const track = dest.stream.getAudioTracks()[0]
+    local.add(track)
     // Look like the real microphone to Meet: its device menu and settings read these.
     Object.defineProperty(track, "label", { get: () => real.label })
     track.getSettings = () => real.getSettings()
@@ -141,6 +217,7 @@
     const native = md.getUserMedia.bind(md)
     md.getUserMedia = async function (constraints) {
       const stream = await native(constraints)
+      stream.getTracks().forEach((t) => local.add(t))
       if (!constraints || !constraints.audio || !stream.getAudioTracks().length) return stream
       try {
         return wrap(stream)

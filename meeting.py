@@ -226,7 +226,7 @@ class Meeting:
             return
         why = self.noise(text, quality, lang, voiced)
         if why:
-            self.log("meeting", f"ignored {text!r}: {why}")
+            self.log("meeting", f"ignored ({WHO[channel]}) {text!r}: {why}")
             return
         who = WHO[channel]
         self.lines.append(Line(at, who, text))
@@ -271,6 +271,14 @@ class Meeting:
                                         f"{who} just said to you: {question}"},
         ]
         reply = clean_reply(self.llm(messages, 200))
+        if self._echoes(reply, question):
+            # Small models sometimes just repeat what they heard. Ask once more, plainly.
+            messages[-1]["content"] += ("\n\nDon't repeat their words back. If they asked "
+                                        "something, answer it; otherwise reply briefly and "
+                                        "naturally, like a person in the meeting would.")
+            reply = clean_reply(self.llm(messages, 200))
+            if self._echoes(reply, question):
+                reply = "I'm here and listening."
         if not reply:
             return
         self.answers += 1
@@ -278,6 +286,11 @@ class Meeting:
         self.send_event("line", who=self.name(), text=reply)
         self.log("meeting", f"{self.name()}: {reply}")
         self._say(reply)
+
+    @staticmethod
+    def _echoes(reply: str, question: str) -> bool:
+        said = lambda t: " ".join(re.findall(r"\w+", t.lower()))
+        return difflib.SequenceMatcher(None, said(reply), said(question)).ratio() > 0.75
 
     def _say(self, text: str) -> None:
         samples, sr = self.synthesize(text)
