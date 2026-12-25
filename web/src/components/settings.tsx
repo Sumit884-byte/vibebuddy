@@ -35,6 +35,7 @@ const GROUPS: { title: string; toggles: Toggle[] }[] = [
       { key: "deep_thinking", label: "Think deeply", hint: "Reason step by step before answering hard questions (why, how, compare, maths, plans) or when you say “think carefully” / “soch ke batao”. Takes a few seconds longer." },
       { key: "learn_words", label: "Learn words by voice", hint: "“{name}, remember the name …” saves it." },
       { key: "meeting_mode", label: "Google Meet", hint: "Join your Google Meet calls through the VibeBuddy browser extension (see extension/README.md). It says hello so everyone knows it's listening, answers out loud when someone says “{name}”, and saves notes with action items in Chats when the call ends. It can only talk while your mic is on in Meet." },
+      { key: "update_check", label: "Tell me about updates", hint: "Once a day, check GitHub for a new version and show a notice. It never installs anything by itself." },
     ],
   },
   {

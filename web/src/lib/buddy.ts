@@ -70,6 +70,9 @@ function rms(analyser: AnalyserNode, data: Float32Array<ArrayBuffer>) {
   return Math.sqrt(sum / data.length)
 }
 
+/** A newer release is out (the app only tells you; it never installs it). */
+export type Update = { version: string; current: string; page: string; download: string }
+
 export function useBuddy() {
   const [state, setState] = useState<BuddyState>("offline")
   const [connected, setConnected] = useState(false)
@@ -91,6 +94,7 @@ export function useBuddy() {
   /** Past conversations (newest first) and which one is open. */
   const [role, setRole] = useState<Role | null>(null)
   const [meeting, setMeeting] = useState<string | null>(null)
+  const [update, setUpdate] = useState<Update | null>(null)
   const [chats, setChats] = useState<{ current: string; items: ChatSummary[] }>({ current: "", items: [] })
   const ignoredTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
 
@@ -230,6 +234,9 @@ export function useBuddy() {
             break
           case "role":
             setRole(msg.role ?? null)
+            break
+          case "update":
+            setUpdate({ version: msg.version, current: msg.current, page: msg.page, download: msg.download })
             break
           case "meeting":
             setMeeting(msg.active ? (msg.title || "Google Meet") : null)
@@ -402,7 +409,7 @@ export function useBuddy() {
 
   return {
     name, state, connected, started, muted, query, timeline, error, levels, elsewhere,
-    profile, enroll, ignored, notice, chats, role, stopRole, meeting,
+    profile, enroll, ignored, notice, chats, role, stopRole, meeting, update,
     start, toggleMute, interrupt, sendText, reclaim,
     newChat, openChat, deleteChat, deleteAllChats,
     startEnroll, cancelEnroll, forgetVoice, setWords, setSettings,

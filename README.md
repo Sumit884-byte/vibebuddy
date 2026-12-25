@@ -15,9 +15,9 @@ A voice assistant that runs on your own computer: macOS, Windows or Linux. You n
 
 ![VibeBuddy: the voice orb, with a chat showing a live weather lookup and a thought-through answer](docs/screenshots/chat.png)
 
-![VibeBuddy architecture: mic, speech detection, speaker ID, Whisper, Qwen3 8B with tools, voice, speakers; only web search and weather go online](docs/architecture.png)
+![VibeBuddy architecture: mic, speech detection, speaker ID, Whisper, Qwen3 8B with tools, voice, speakers; only web search, weather and the update check go online](docs/architecture.png)
 
-Everything runs on your computer except web search (Yahoo, Bing, Google and others through `ddgs`) and weather (Open-Meteo, no key needed).
+Everything runs on your computer except web search (Yahoo, Bing, Google and others through `ddgs`), weather (Open-Meteo, no key needed) and, in downloaded copies, a once-a-day check for a new version (one request to GitHub, which you can switch off).
 
 ## Screenshots
 
@@ -112,6 +112,7 @@ Every feature has a switch under **Settings → Features**:
 | Interrupt by talking | Talk while it's speaking to cut it off |
 | Smart interruptions | Pauses first, then carries on if it was just “mm-hmm”, “haan”, a cough or noise. Borrowed from LiveKit's false-interruption handling and Pipecat's minimum-words rule |
 | Dynamic listening | No fixed pause before it answers. As soon as you pause, Whisper transcribes what you said so far in the background. If it reads as finished, the turn ends at once; if you trail off ("…and", "because", "matlab"), it waits up to 1.6 s; otherwise it uses a pause learned from how you talk. The early transcript is reused, so it isn't transcribed twice. In tests, the text was ready for the AI 350–470 ms after you stopped talking (900 ms for Hindi), against 1.0–1.1 s with a fixed 700 ms pause, and a 0.7–1 s mid-sentence pause no longer cut you off |
+| Update notices | Downloaded copies check GitHub once a day for a new release. If there is one, a banner says so, with a Download button for your computer's file and a link to what's new. It never downloads or installs anything by itself: install the new file over the old one and your models, chats and settings stay. Switch it off in Settings → Features (“Tell me about updates”) |
 | Indian pronunciation | Hindi words and Indian names are written in Devanagari, so the voice says them with an Indian accent |
 | Only answer my voice | Once it has learned your voice, it ignores other people, the TV and videos |
 | Keep learning my voice | Updates your voice print slightly each time it clearly hears you |

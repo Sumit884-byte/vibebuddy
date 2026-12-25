@@ -21,7 +21,7 @@
   <circle cx="1420" cy="120" r="80" fill="url(#glow)"/>
   <circle cx="1420" cy="120" r="34" fill="url(#orb)"/>
   <text x="1490" y="122" fill="#f5f3ff" font-size="66" font-weight="800">VibeBuddy architecture</text>
-  <text x="1492" y="174" fill="#a78bfa" font-size="32">Runs on your computer; only search and weather go online</text>
+  <text x="1492" y="174" fill="#a78bfa" font-size="32">Runs on your computer; only three small things go online</text>
 
   <!-- mic -->
   <rect class="io" x="120" y="60" width="560" height="190" rx="28"/>
@@ -79,7 +79,7 @@
 
   <rect class="net" x="1640" y="1420" width="640" height="140" rx="28"/>
   <text class="t" x="1960" y="1482" fill="#e0f2fe">Internet (only these)</text>
-  <text class="s" x="1960" y="1528" fill="#7dd3fc">web search (ddgs), weather (Open-Meteo)</text>
+  <text class="s" x="1960" y="1528" fill="#7dd3fc">web search, weather, update check</text>
 
   <!-- edges -->
   <path class="e" d="M400,250 V412" marker-end="url(#a)"/>

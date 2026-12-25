@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
-import { Brain, Calculator, ChevronRight, Drama, Globe, Languages, Lock, Mic, MicOff, Plus, SendHorizontal, Square, Video, X } from "lucide-react"
+import { Brain, Calculator, ChevronRight, Download, Drama, Globe, Languages, Lock, Mic, MicOff, Plus, SendHorizontal, Square, Video, X } from "lucide-react"
 
 import { AnimatedList } from "@/components/ui/animated-list"
 import { AnimatedShinyText } from "@/components/ui/animated-shiny-text"
@@ -172,6 +172,31 @@ function Formatted({ text }: { text: string }) {
   )
 }
 
+/** "VibeBuddy 1.0.2 is out": a notice with a link to the download, never an automatic install. */
+function UpdateBanner({ r }: { r: ReturnType<typeof useBuddy> }) {
+  const u = r.update
+  const [hidden, setHidden] = useState(() => localStorage.getItem("vb-update-later") ?? "")
+  if (!u || r.profile.settings?.update_check === false || hidden === u.version) return null
+  const later = () => {
+    localStorage.setItem("vb-update-later", u.version)
+    setHidden(u.version)
+  }
+  return (
+    <div className="relative z-20 flex flex-wrap items-center justify-center gap-x-4 gap-y-2 border-b border-violet-500/30 bg-violet-500/10 px-6 py-2 text-sm">
+      <span className="flex items-center gap-2 text-violet-100">
+        <Download className="size-4 text-violet-300" />
+        VibeBuddy {u.version} is out. You have {u.current}.
+      </span>
+      <span className="flex items-center gap-3">
+        <a href={u.download} target="_blank" rel="noreferrer"
+           className="rounded-md bg-violet-500 px-3 py-1 font-medium text-white hover:bg-violet-400">Download</a>
+        <a href={u.page} target="_blank" rel="noreferrer" className="text-violet-200 underline-offset-4 hover:underline">What’s new</a>
+        <button type="button" onClick={later} className="text-muted-foreground hover:text-foreground">Later</button>
+      </span>
+    </div>
+  )
+}
+
 function Message({ item }: { item: TimelineItem }) {
   if (item.kind === "thought") return <Thought text={item.text} done={item.done} />
   if (item.kind === "code") {
@@ -262,6 +287,7 @@ export default function App() {
           <Particles className="absolute inset-0" quantity={90} ease={80} color="#c4b5fd" refresh />
         )}
 
+        <UpdateBanner r={r} />
         <header className="relative z-10 flex items-center justify-between px-6 py-4">
           <h1 className="text-2xl font-semibold tracking-tight">
             <AuroraText colors={AURORA}>VibeBuddy</AuroraText>

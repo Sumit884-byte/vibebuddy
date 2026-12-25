@@ -36,6 +36,7 @@ import expressive
 import mathcode
 import meeting
 import search
+import updates
 import webrtcvad
 from aiohttp import WSMsgType, web
 
@@ -272,7 +273,8 @@ class Settings:
         "voice": "hf_alpha",
         "speed": 1.1,
         "silence_ms": 700,            # the fixed pause, when dynamic_turns is off
-        "dynamic_turns": True,        # end your turn when you sound finished, not after a fixed pause
+        "dynamic_turns": True,
+        "update_check": True,         # tell you when a new version is out (never auto-installs)        # end your turn when you sound finished, not after a fixed pause
     }
 
     def __init__(self, overrides: dict):
@@ -1007,6 +1009,7 @@ class Hub:
     def __init__(self):
         self.loop: asyncio.AbstractEventLoop | None = None
         self.ws: web.WebSocketResponse | None = None
+        self.update: dict | None = None   # a newer release, shown to every window that connects
 
     def _send(self, send):
         ws, loop = self.ws, self.loop
@@ -2935,6 +2938,8 @@ def make_app(hub: Hub, brain: Brain, listener: Listener, speaker: Speaker,
         await ws.send_str(json.dumps({"type": "role", "role": brain.role}))
         if meet is not None and meet.active:
             await ws.send_str(json.dumps({"type": "meeting", "active": True, "title": meet.title}))
+        if hub.update and brain.settings["update_check"]:
+            await ws.send_str(json.dumps({"type": "update", **hub.update}))
         greeted = False
         async for msg in ws:
             if msg.type == WSMsgType.BINARY:
@@ -2998,6 +3003,25 @@ def make_app(hub: Hub, brain: Brain, listener: Listener, speaker: Speaker,
     return app
 
 
+def watch_for_updates(hub: Hub, settings: Settings) -> None:
+    """At start and then daily, see if a newer release is out, and tell the app. Only a
+    notice: downloading and installing is up to you. Source checkouts never check."""
+    if updates.installed_version(ROOT) is None:
+        return
+    time.sleep(20)  # let the models load first
+    while True:
+        if settings["update_check"]:
+            try:
+                found = updates.check(ROOT)
+                if found and found != hub.update:
+                    log("update", f"VibeBuddy {found['version']} is out (you have {found['current']})")
+                    hub.update = found
+                    hub.event("update", **found)
+            except Exception as e:
+                log("update", f"couldn't check for updates: {e}")
+        time.sleep(24 * 3600)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="VibeBuddy, a local voice assistant")
     p.add_argument("--llm", default="qwen3:8b", help="Ollama model (must support tools)")
@@ -3047,6 +3071,7 @@ def main() -> None:
     brain.listener = listener
     meet = make_meeting(brain, speaker)
     threading.Thread(target=brain.run, daemon=True).start()
+    threading.Thread(target=watch_for_updates, args=(hub, settings), daemon=True).start()
 
     async def serve():
         hub.loop = asyncio.get_running_loop()
