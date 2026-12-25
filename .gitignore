@@ -22,11 +22,3 @@ mac/.build/
 
 # macOS
 .DS_Store
-
-# demo video build outputs
-video/frames/
-video/tape/
-video/intro_frames/
-video/preview/
-video/*.mp4
-video/*.wav
