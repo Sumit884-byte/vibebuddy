@@ -32,6 +32,7 @@ from pathlib import Path
 
 import numpy as np
 
+import bengali_tts
 import expressive
 import mathcode
 import meeting
@@ -185,6 +186,19 @@ REPLY_LANGUAGES = {
 }
 
 
+# Languages qwen3:8b writes poorly (its Bengali is broken: it even read the name "Buddy" as
+# বাড়ি, "house"). For these, every model call switches to a stronger installed model.
+REGIONAL_LANGS = {"bn", "ta", "te", "mr", "gu", "pa", "kn", "ml", "or"}
+REGIONAL_MODELS = ["gpt-oss:20b", "gpt-oss:120b"]  # tried in order; gpt-oss writes fluent Bengali
+
+
+def think_arg(model: str, think: bool):
+    """Ollama's think option for a model: gpt-oss can't switch reasoning off, only down."""
+    if "gpt-oss" in model:
+        return "medium" if think else "low"
+    return think
+
+
 def locked_language_note(code: str) -> str:
     """A hard rule for a reply language you picked in the UI."""
     if code == "en":
@@ -198,7 +212,8 @@ def locked_language_note(code: str) -> str:
                 "Hindi words in Devanagari, English words in Latin letters.")
     name = REPLY_LANGUAGES[code]
     return (f"HARD RULE: reply only in {name}, in its native script, whatever language the "
-            f"user speaks.")
+            f"user speaks. Your own name, {assistant_name()}, is a name: keep it as it is and "
+            f"never translate it into a {name} word.")
 
 
 def language_note(text: str, heard_lang: str | None) -> str:
@@ -274,7 +289,8 @@ class Settings:
         "speed": 1.1,
         "silence_ms": 700,            # the fixed pause, when dynamic_turns is off
         "dynamic_turns": True,
-        "update_check": True,         # tell you when a new version is out (never auto-installs)        # end your turn when you sound finished, not after a fixed pause
+        "update_check": True,
+        "regional_model": True,       # a stronger model for Bengali, Tamil, Telugu… when installed         # tell you when a new version is out (never auto-installs)        # end your turn when you sound finished, not after a fixed pause
     }
 
     def __init__(self, overrides: dict):
@@ -1172,11 +1188,30 @@ class Speaker:
                 log("voice", f"expressive voice failed, using Kokoro: {ex}")
         return self._kokoro(expressive.strip_tags(text))
 
+    def _bengali(self):
+        """The Bengali voice (tiny-swara), downloaded (8 MB) and loaded the first time it's
+        needed. None if that fails; Kokoro reads Bengali then, not well."""
+        if getattr(self, "_bn", None) is None and not getattr(self, "_bn_failed", False):
+            try:
+                self._bn = bengali_tts.BengaliVoice(bengali_tts.download(MODELS_DIR / "tiny-swara"))
+                log("voice", "Bengali voice ready (tiny-swara)")
+            except Exception as e:
+                self._bn_failed = True
+                log("voice", f"couldn't load the Bengali voice, using Kokoro: {e}")
+        return getattr(self, "_bn", None)
+
     def _kokoro(self, text: str) -> tuple[np.ndarray, int]:
         """Speak each run of the sentence with its own language's pronunciation."""
         parts, sr = [], 24000
         if not text.strip():
             return np.zeros(0, dtype=np.float32), sr
+        if bengali_tts.has_bengali(text) and (bn := self._bengali()) is not None:
+            # A native Bengali voice reads the whole sentence, English words included.
+            try:
+                voice = "BM" if self.voice[1:2] == "m" else "BF"
+                return bn.speak(text, voice, self.settings["speed"]), bengali_tts.SAMPLE_RATE
+            except Exception as e:
+                log("tts", f"Bengali voice failed, using Kokoro: {e}")
         latin = self.english(self.latin_lang)
         if self.settings["indian_pronunciation"]:
             runs = split_by_script(text, latin)
@@ -1959,7 +1994,9 @@ class Brain:
 
         self.hub, self.speaker = hub, speaker
         self.voice, self.words = voice, words
-        self.llm, self.whisper, self.language = llm, whisper, language
+        self.main_llm, self.whisper, self.language = llm, whisper, language
+        self._installed: tuple[float, list[str]] = (0.0, [])  # Ollama models, cached
+        self._model_in_use = llm
         self.client = ollama.Client()
         self.chats = Chats()
         self.chat_id = self.chats.current()
@@ -1996,11 +2033,52 @@ class Brain:
             except Exception as e:
                 log("hearing", f"couldn't load {self.hearing.better}: {e}")
         threading.Thread(target=load_better, daemon=True).start()
-        self.client.chat(model=self.llm, messages=[{"role": "user", "content": "hi"}],
-                         think=False, options={"num_predict": 1})
+        self.client.chat(model=(m := self.llm), messages=[{"role": "user", "content": "hi"}],
+                         think=think_arg(m, False), options={"num_predict": 1})
+
+    @property
+    def llm(self) -> str:
+        """The model for the language you're using now: the main one, or a stronger installed
+        one for Bengali, Tamil, Telugu and the like (see REGIONAL_LANGS)."""
+        model = self.main_llm
+        if self.settings["regional_model"] and self.reply_lang() in REGIONAL_LANGS:
+            model = self.regional_llm() or model
+        if model != self._model_in_use:
+            self._model_in_use = model
+            log("model", f"using {model} for {REPLY_LANGUAGES.get(self.reply_lang(), self.reply_lang())}")
+        return model
+
+    def reply_lang(self) -> str:
+        """The language replies are in: the one you locked, else the one you're speaking."""
+        locked = self.settings["reply_language"]
+        if locked != "auto":
+            return locked
+        last = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), "")
+        scripts = [script_of(ch) for ch in last if script_of(ch) not in (None, "latin")]
+        return max(set(scripts), key=scripts.count) if scripts else self.heard_lang
+
+    def regional_llm(self) -> str | None:
+        """The first installed model from REGIONAL_MODELS (checked at most every 5 minutes)."""
+        checked, names = self._installed
+        if time.time() - checked > 300:
+            try:
+                names = [m.model for m in self.client.list().models]
+            except Exception:
+                pass
+            self._installed = (time.time(), names)
+        return next((m for m in REGIONAL_MODELS if m in names), None)
 
     def update_settings(self, changes: dict) -> None:
         applied = self.settings.update(changes)
+        if applied.get("reply_language") in REGIONAL_LANGS or "regional_model" in applied:
+            def warm():  # load the stronger model now, not when you next speak
+                model = self.llm
+                try:
+                    self.client.chat(model=model, messages=[{"role": "user", "content": "hi"}],
+                                     think=think_arg(model, False), options={"num_predict": 1})
+                except Exception as e:
+                    log("model", f"couldn't load {model}: {e}")
+            threading.Thread(target=warm, daemon=True).start()
         if applied.get("expressive_voice"):
             self.speaker.start_expressive()
         if applied:
@@ -2105,7 +2183,7 @@ class Brain:
             return text
         convo = "\n".join(f"{m['role']}: {m['content'][:300]}" for m in recent)
         try:
-            r = self.client.chat(model=self.llm, think=False, options={"temperature": 0,
+            r = self.client.chat(model=(m := self.llm), think=think_arg(m, False), options={"temperature": 0,
                                  "num_predict": 60}, messages=[
                 {"role": "system", "content": rewrite_prompt()},
                 {"role": "user", "content": f"Conversation:\n{convo}\n\nLatest message: {text}"}])
@@ -2124,7 +2202,7 @@ class Brain:
         convo = "\n".join(f"{m['role']}: {m['content'][:300]}" for m in recent) or "(none yet)"
         started = time.monotonic()
         try:
-            r = self.client.chat(model=self.llm, think=False, keep_alive="30m", options={
+            r = self.client.chat(model=(m := self.llm), think=think_arg(m, False), keep_alive="30m", options={
                 "temperature": 0, "num_predict": len(text.split()) * 3 + 20}, messages=[
                 {"role": "system", "content": cleanup_prompt()},
                 {"role": "user", "content": f"Conversation so far:\n{convo}\n\n"
@@ -2620,14 +2698,17 @@ class Brain:
             retry_lock = cut_thinking = False
             tools = [t for t in TOOLS if self.settings[TOOL_SETTING[t["function"]["name"]]]]
             playing = self.role and self.settings["role_play"]
-            stream = self.client.chat(model=self.llm, messages=messages, tools=tools or None,
-                                      stream=True, think=think,  # a character: livelier, less predictable
+            model = self.llm
+            stream = self.client.chat(model=model, messages=messages, tools=tools or None,
+                                      stream=True, think=think_arg(model, think),  # a character: livelier, less predictable
                                       options={"temperature": 0.95, "top_p": 0.95} if playing else None)
             started = time.time()
             for chunk in stream:
                 if interrupted.is_set() or retry_lock:
                     break
                 msg = chunk.message
+                if getattr(msg, "thinking", None) and not think:
+                    continue  # gpt-oss always reasons a little: keep that quiet when not asked
                 if getattr(msg, "thinking", None):
                     if not said_thinking and not spoken.strip() and self.settings["search_filler"]:
                         said_thinking = True
@@ -2842,7 +2923,7 @@ def make_meeting(brain: Brain, speaker: Speaker) -> meeting.Meeting:
         return heard_noise(text, quality, lang, brain.known_languages(), voiced)
 
     def llm(messages: list, max_tokens: int) -> str:
-        r = brain.client.chat(model=brain.llm, messages=messages, think=False,
+        r = brain.client.chat(model=(m := brain.llm), messages=messages, think=think_arg(m, False),
                               options={"num_predict": max_tokens, "temperature": 0.3})
         return r["message"]["content"]
 

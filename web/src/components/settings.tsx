@@ -57,6 +57,7 @@ const GROUPS: { title: string; toggles: Toggle[] }[] = [
   {
     title: "Language",
     toggles: [
+      { key: "regional_model", label: "Stronger model for Indian languages", hint: "For Bengali, Tamil, Telugu, Marathi and others, use gpt-oss:20b if it’s installed (ollama pull gpt-oss:20b, 13 GB). qwen3:8b writes them poorly." },
       { key: "indian_pronunciation", label: "Indian pronunciation", hint: "Say Hindi words and Indian names with an Indian accent." },
     ],
   },
