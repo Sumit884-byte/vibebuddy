@@ -34,7 +34,7 @@ const GROUPS: { title: string; toggles: Toggle[] }[] = [
       { key: "math_code", label: "Math with code", hint: "For sums, percentages, bill splits, interest, dates and conversions it writes a few lines of Python and runs them, so the numbers come out exact. The code runs in a locked-down sandbox and shows up in the chat." },
       { key: "deep_thinking", label: "Think deeply", hint: "Reason step by step before answering hard questions (why, how, compare, maths, plans) or when you say “think carefully” / “soch ke batao”. Takes a few seconds longer." },
       { key: "learn_words", label: "Learn words by voice", hint: "“{name}, remember the name …” saves it." },
-      { key: "meeting_mode", label: "Google Meet", hint: "Join your Google Meet calls through the VibeBuddy browser extension (see extension/README.md). It says hello so everyone knows it's listening, answers out loud when someone says “{name}”, and saves notes with action items in Chats when the call ends. It can only talk while your mic is on in Meet." },
+      { key: "meeting_mode", label: "Google Meet & Zoom", hint: "Join your Google Meet and Zoom Web calls through the VibeBuddy browser extension (see extension/README.md). It says hello so everyone knows it's listening, answers out loud when someone says “{name}”, and saves notes with action items in Chats when the call ends. It can only talk while your mic is on in the call." },
       { key: "update_check", label: "Tell me about updates", hint: "Once a day, check GitHub for a new version and show a notice. It never installs anything by itself." },
     ],
   },
@@ -114,6 +114,40 @@ function AssistantName({ r }: { r: Buddy }) {
         onKeyDown={(e) => e.key === "Enter" && (e.currentTarget.blur())}
       />
     </section>
+  )
+}
+
+type Recommendation = {
+  hardware: { os_name: string; is_apple_silicon: boolean; ram_gb: number; nvidia_vram_gb: number }
+  preset: { tier: string; llm: string; whisper: string; tts: string; rationale: string }
+}
+
+// What suits this computer, from GET /api/recommend-models (hardware.py).
+function RecommendedModels({ connected }: { connected: boolean }) {
+  const [info, setInfo] = useState<Recommendation | null>(null)
+  useEffect(() => {
+    if (!connected) return
+    fetch("/api/recommend-models")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => data && setInfo(data))
+      .catch(() => {})
+  }, [connected])
+  if (!info) {
+    return <p className="text-xs text-muted-foreground">Run <code className="font-mono">uv run vibebuddy.py --recommend-models</code> to see the models that suit this computer.</p>
+  }
+  const { hardware: hw, preset } = info
+  const chip = hw.is_apple_silicon ? "Apple Silicon" : hw.os_name
+  return (
+    <div className="space-y-1 rounded-md border p-3 text-xs">
+      <div className="font-medium">{preset.tier}</div>
+      <div className="text-muted-foreground">
+        {chip} · {hw.ram_gb} GB RAM{hw.nvidia_vram_gb ? ` · ${hw.nvidia_vram_gb} GB NVIDIA VRAM` : ""}
+      </div>
+      <div className="pt-1 font-mono text-[11px]">
+        {preset.llm} · {preset.whisper.replace("mlx-community/", "")} · {preset.tts}
+      </div>
+      <div className="text-muted-foreground">{preset.rationale}</div>
+    </div>
   )
 }
 
@@ -197,6 +231,10 @@ export function SettingsPanel({ r, prefs, setPrefs }: {
                 })}
               </section>
             ))}
+            <section className="space-y-3">
+              <h3 className="mb-1 text-xs font-medium tracking-wide text-muted-foreground uppercase">Recommended models</h3>
+              <RecommendedModels connected={r.connected} />
+            </section>
             <section>
               <h3 className="mb-1 text-xs font-medium tracking-wide text-muted-foreground uppercase">Display</h3>
               <Row label="Animations" hint="Particles, ripples and the glowing orb.">

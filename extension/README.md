@@ -1,6 +1,6 @@
-# VibeBuddy for Google Meet
+# VibeBuddy for Google Meet & Zoom
 
-This browser extension brings your VibeBuddy assistant into Google Meet calls:
+This browser extension brings your VibeBuddy assistant into Google Meet and Zoom Web (zoom.us/wc) calls:
 
 - **Live notes:** it keeps a transcript of the call, with your lines marked "You" and everyone else's "Someone".
 - **Ask it anything:** say its name in the call ("Buddy, what did we decide about the launch date?") and it answers out loud, so everyone hears it. It uses what was said in the meeting, or general knowledge. Say just "Buddy?" and it replies "Yes?", then takes your next sentence as the question. "Buddy, stop" cuts it off.
@@ -10,7 +10,7 @@ Everything happens on your computer. The extension only talks to VibeBuddy at `1
 
 ## Set it up
 
-1. In VibeBuddy, open **Settings → Features** and turn on **Google Meet**.
+1. In VibeBuddy, open **Settings → Features** and turn on **Google Meet & Zoom**.
 2. In Chrome, Edge or Brave, open `chrome://extensions` (`edge://extensions` in Edge), turn on **Developer mode**, click **Load unpacked** and choose this `extension` folder.
 3. Join a Google Meet call. A small pill in the bottom-left corner shows "Buddy is listening and taking notes".
 

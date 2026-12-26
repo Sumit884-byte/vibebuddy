@@ -12,7 +12,7 @@ cd "$ROOT"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/scripts" "$OUT/web"
-cp app.py vibebuddy.py bengali_tts.py expressive.py mathcode.py meeting.py search.py updates.py \
+cp app.py vibebuddy.py bengali_tts.py expressive.py hardware.py mathcode.py meeting.py search.py updates.py \
    pyproject.toml uv.lock LICENSE README.md "$OUT/"
 git ls-files extension | while read -r f; do mkdir -p "$OUT/$(dirname "$f")"; cp "$f" "$OUT/$f"; done
 cp scripts/icon.png scripts/icon.ico scripts/install_windows.ps1 scripts/install_linux.sh "$OUT/scripts/"

@@ -34,6 +34,7 @@ import numpy as np
 
 import bengali_tts
 import expressive
+import hardware
 import mathcode
 import meeting
 import search
@@ -3219,9 +3220,14 @@ def make_app(hub: Hub, brain: Brain, listener: Listener, speaker: Speaker,
         # Never cache the page itself, or an update keeps showing the old interface.
         return web.FileResponse(WEB_DIST / "index.html", headers={"Cache-Control": "no-cache"})
 
+    async def recommend_models(_request):
+        # Models that suit this computer (RAM, Apple Silicon, NVIDIA VRAM), for Settings.
+        return web.json_response(await asyncio.to_thread(hardware.recommendation_dict))
+
     app = web.Application()
     app.router.add_get("/ws", ws_handler)
     app.router.add_get("/meet", meet_handler)
+    app.router.add_get("/api/recommend-models", recommend_models)
     if WEB_DIST.exists():
         app.router.add_get("/", index)
         app.router.add_static("/", WEB_DIST)
@@ -3269,8 +3275,17 @@ def main() -> None:
     p.add_argument("--voice-threshold", type=float, default=0.45,
                    help="How closely a voice must match yours once the assistant has learned it (0-1)")
     p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--host", default="127.0.0.1",
+                   help="Address to listen on. Keep 127.0.0.1 (this computer only); anything "
+                        "else lets other devices on your network use the assistant and its mic")
     p.add_argument("--no-browser", action="store_true", help="Don't open the browser")
+    p.add_argument("--recommend-models", action="store_true",
+                   help="Print the models that suit this computer and exit")
     args = p.parse_args()
+
+    if args.recommend_models:
+        print(hardware.format_recommendation(*hardware.recommend_models()))
+        return
 
     if not WEB_DIST.exists():
         log("setup", "web/dist not found: run `cd web && npm run build`, or use `npm run dev`")
@@ -3302,7 +3317,10 @@ def main() -> None:
         hub.loop = asyncio.get_running_loop()
         runner = web.AppRunner(make_app(hub, brain, listener, speaker, meet))
         await runner.setup()
-        await web.TCPSite(runner, "127.0.0.1", args.port).start()
+        await web.TCPSite(runner, args.host, args.port).start()
+        if args.host not in ("127.0.0.1", "localhost", "::1"):
+            log("setup", f"listening on {args.host}: anyone on your network can reach the "
+                         "assistant (there's no password). Use only on a network you trust.")
         url = f"http://localhost:{args.port}"
         log("ready", f"open {url} and press Start")
         if not args.no_browser and WEB_DIST.exists():

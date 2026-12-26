@@ -104,7 +104,7 @@ Every feature has a switch under **Settings → Features**:
 | AI cleanup of what it heard | Before answering, the AI reads Whisper's transcript alongside the conversation and fixes sound-alike mistakes ("trending depots" → "trending repos", "whether" → "weather"), ums, stutters and punctuation. It keeps your wording, slang and language, Hinglish included, and falls back to the raw transcript if the fix looks like a different message. It adds about half a second; switch it off in Settings → Your voice & hearing |
 | Role-play | Say “act like a Japanese girl”, “be a grumpy pirate” or anything else, and it becomes that character: it invents a name and life story, picks a matching voice (Japanese, British, American, Indian, Spanish, French and more), stays in character, and its mood and habits change a little every turn so it doesn't feel scripted. A badge shows who it's playing; say “be yourself again” or press × to stop. Each chat remembers its character. Characters are always adults and it stays non-sexual |
 | “Let me look that up” | Says something while searching, and “Hmm, let me think” while thinking |
-| Google Meet | Turn it on in Settings and install the browser extension in [`extension/`](extension/README.md), and it sits in your Google Meet calls: it says hello so everyone knows an AI is listening, keeps a live transcript, answers out loud when someone says its name (“Buddy, what did we decide about the launch?”), and when the call ends saves notes with a summary, decisions and action items as a chat you can open and ask about. Off by default |
+| Google Meet & Zoom | Turn it on in Settings and install the browser extension in [`extension/`](extension/README.md), and it sits in your Google Meet and Zoom Web (zoom.us/wc) calls: it says hello so everyone knows an AI is listening, keeps a live transcript, answers out loud when someone says its name (“Buddy, what did we decide about the launch?”), and when the call ends saves notes with a summary, decisions and action items as a chat you can open and ask about. Off by default |
 | Personality | Warm and playful, with opinions and favourites, and consistent about what it said earlier. Off: a neutral assistant |
 | Greeting | Says hi when you press Start |
 | Your assistant's name | Call it anything (**Settings → Features**, top). It answers to that name, introduces itself with it, and saying the name while it talks stops it. New installs start as “Buddy” |
@@ -158,7 +158,7 @@ Everything personal is kept in `profile/`, which git ignores:
 - `voice.npy`: your voice print.
 - `words.json`: your names and words.
 - `settings.json`: your switches.
-- `meetings/`: notes and the full transcript of each Google Meet call, as Markdown.
+- `meetings/`: notes and the full transcript of each Google Meet or Zoom call, as Markdown.
 - `corrections/`: each misheard clip as a `.wav`, plus `log.jsonl` with the fast and accurate transcripts. You can use these later to fine-tune Whisper on your voice.
 
 ## Developing the UI
@@ -175,4 +175,6 @@ Main files:
 
 ## Command-line flags
 
-`--llm`, `--whisper`, `--better-whisper`, `--voice`, `--speed`, `--silence-ms`, `--barge-in-ms`, `--barge-in-db`, `--voice-threshold`, `--port`, `--no-browser`. Run `uv run vibebuddy.py --help` for details. The Settings panel overrides `--voice`, `--speed` and `--silence-ms` once you change them there.
+`--llm`, `--whisper`, `--better-whisper`, `--voice`, `--speed`, `--silence-ms`, `--barge-in-ms`, `--barge-in-db`, `--voice-threshold`, `--port`, `--host`, `--no-browser`. Run `uv run vibebuddy.py --help` for details. `--host` defaults to `127.0.0.1` (this computer only); there's no password, so only change it on a network you trust.
+
+Not sure which models suit your computer? `uv run vibebuddy.py --recommend-models` checks your RAM, Apple Silicon and NVIDIA graphics memory and prints the models to use, and Settings shows the same under Recommended models. The Settings panel overrides `--voice`, `--speed` and `--silence-ms` once you change them there.
