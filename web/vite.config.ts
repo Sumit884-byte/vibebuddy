@@ -8,6 +8,9 @@ export default defineConfig({
   resolve: { alias: { '@': path.resolve(__dirname, './src') } },
   server: {
     // In dev, forward the WebSocket to the Python backend.
-    proxy: { '/ws': { target: 'ws://127.0.0.1:8765', ws: true } },
+    proxy: {
+      '/ws': { target: 'ws://127.0.0.1:8765', ws: true },
+      '/api': 'http://127.0.0.1:8765',
+    },
   },
 })
