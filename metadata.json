@@ -1,6 +1,0 @@
-{
-  "name": "VibeBuddy Expansion Studio",
-  "description": "Local-first voice companion suite with Google Meet & Zoom Meeting Mode, Alexa Bridge fast-path tester, BYOK provider config, hardware-aware model recommendations, mobile companion preview, and downloadable PR scaffolding.",
-  "requestFramePermissions": ["microphone"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
