@@ -2,7 +2,7 @@
 // background worker, which talks to VibeBuddy on this computer. Also shows a small status
 // pill on the page, so it's always visible that VibeBuddy is listening.
 (() => {
-  const MEETING = /^\/[a-z]{3,4}-[a-z]{4}-[a-z]{3}/ // meet.google.com/abc-defg-hij
+  const MEETING = /^\/(?:[a-z]{3,4}-[a-z]{4}-[a-z]{3}|wc\/)/ // meet.google.com/abc-defg-hij or zoom.us/wc/...
   let port = null
   let state = "idle"
   let name = "VibeBuddy"
@@ -31,8 +31,8 @@
   }
 
   function title() {
-    const t = document.title.replace(/^Meet\s*[-–:]\s*/i, "").trim()
-    return t && !/^google meet$/i.test(t) ? t : location.pathname.slice(1)
+    const t = document.title.replace(/^(?:Meet|Zoom)\s*[-–:]\s*/i, "").trim()
+    return t && !/^(?:google meet|zoom)$/i.test(t) ? t : location.pathname.slice(1)
   }
 
   function connect() {

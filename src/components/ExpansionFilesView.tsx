@@ -13,16 +13,17 @@ const CATEGORIES: Array<{id: 'all' | ExpansionFile['category']; label: string}> 
   {id: 'all', label: 'All files'},
   {id: 'extension', label: 'Extension'},
   {id: 'alexa-skill', label: 'Alexa'},
+  {id: 'mobile', label: 'Mobile'},
   {id: 'python', label: 'Python'},
   {id: 'docs', label: 'PR & Docs'},
 ];
 
 const PR_CHECKLIST = [
-  'Confirmed profile/, .env, and alexa-skill/config.js are ignored in git status',
-  'Rebuilt web frontend (cd web && npm run build) so web/dist matches settings UI',
-  'Verified default local startup (uv run vibebuddy.py) with Ollama qwen3:8b + Whisper turbo',
-  'Tested Meet/Zoom tabCapture audio stream bypassing sherpa-onnx speaker verification',
-  'Verified Alexa POST /query returns HTTP 401 without Basic Auth and responds in < 5s with auth',
+  'Preserved existing .gitignore entries (profile/, models/, .venv/) and appended only new ignores',
+  'Preserved original README.md (logo, download buttons, screenshots, install guide intact)',
+  'No AI Studio leftovers pushed (no metadata.json, server.ts, root package.json, or public/assets/aistudio/)',
+  'Default runtime stays local-first (Ollama qwen3:8b + Whisper + Kokoro) bound to 127.0.0.1',
+  'Rebuilt web frontend inside web/ (cd web && npm run build) and tested Meet/Zoom + Alexa /query',
 ];
 
 function ArchitectureDiagrams() {
@@ -170,6 +171,17 @@ export function ExpansionFilesView({
           <FolderArchive className="h-3.5 w-3.5" />
           {downloadingZip ? 'Packaging...' : 'Download bundle (.zip)'}
         </button>
+      </div>
+
+      <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs leading-relaxed text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+        <strong>Merge-safe export:</strong> Do not push this AI Studio workspace directly into{' '}
+        <code className="font-mono">Sumit884-byte/vibebuddy</code>. Download the bundle above and copy only{' '}
+        <code className="font-mono">extension/</code>, <code className="font-mono">alexa-skill/</code>,{' '}
+        <code className="font-mono">mobile/</code>, and <code className="font-mono">vibebuddy_addons/</code>{' '}
+        into your local clone, keeping the original <code className="font-mono">README.md</code>,{' '}
+        <code className="font-mono">.gitignore</code> (<code className="font-mono">profile/</code>,{' '}
+        <code className="font-mono">models/</code>, <code className="font-mono">.venv/</code>), and{' '}
+        <code className="font-mono">web/</code> build intact.
       </div>
 
       <ArchitectureDiagrams />

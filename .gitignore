@@ -1,8 +1,33 @@
-node_modules/
-build/
-dist/
-coverage/
-.DS_Store
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Downloaded speech/voice models (fetched on first run)
+models/
+
+# Your personal data: voice print, chats, words, corrections, settings
+profile/
+
+# Logs
 *.log
-.env*
-!.env.example
+logs/
+
+# Builds
+dist/
+web/dist/
+web/node_modules/
+mac/.build/
+*.part
+
+# macOS
+.DS_Store
+
+# Local env & optional expansion artifacts
+.env
+.env.local
+alexa-skill/config.js
+extension/dist/
+mobile/node_modules/
+mobile/.expo/
+

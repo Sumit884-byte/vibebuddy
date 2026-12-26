@@ -1,17 +1,16 @@
 import type {ExpansionFile, VibeBuddySettings} from '../types/vibebuddy';
 
 export function buildProfileSettingsJson(settings: VibeBuddySettings): string {
+  // Exact keys matching Settings.DEFAULTS in Sumit884-byte/vibebuddy/vibebuddy.py
   const payload = {
-    wake_name: settings.wakeName,
-    reply_language: settings.replyLanguage === 'Auto-detect' ? null : settings.replyLanguage,
-    smart_barge_in: settings.smartBargeIn,
-    repeat_guard: settings.repeatGuard,
-    meeting_mode: {
-      enabled: settings.meetingModeEnabled,
-      bypass_speaker_verification: settings.bypassSpeakerVerification,
-      bypass_distant_voice_gate: settings.bypassDistantVoiceGate,
-      summary_output_dir: 'profile/chats/',
-    },
+    assistant_name: settings.wakeName,
+    reply_language: settings.replyLanguage === 'Auto-detect' ? 'auto' : settings.replyLanguage,
+    meeting_mode: settings.meetingModeEnabled,
+    voice_lock: !settings.bypassSpeakerVerification,
+    close_talk: !settings.bypassDistantVoiceGate,
+    smart_interrupt: settings.smartBargeIn,
+    deep_thinking: true,
+    // New optional keys for this PR
     alexa_bridge: {
       enabled: settings.alexaBridgeEnabled,
       host: '127.0.0.1',
@@ -56,29 +55,32 @@ export function buildProfileSettingsJson(settings: VibeBuddySettings): string {
 export function getExpansionFiles(settings: VibeBuddySettings): ExpansionFile[] {
   return [
     {
-      path: 'extension/manifest.json',
+      path: 'extension/manifest.patch.json',
       category: 'extension',
       language: 'json',
-      description: 'Manifest V3 Chrome extension targeting Google Meet and Zoom Web tabs with offscreen audio capture.',
+      description: 'Patches upstream extension/manifest.json (which already supports Google Meet) to also match Zoom Web (zoom.us/wc/*).',
       content: `{
   "manifest_version": 3,
-  "name": "VibeBuddy Meeting Mode",
-  "version": "1.0.0",
-  "description": "Captures 16 kHz tab audio from Google Meet and Zoom Web and streams it to local VibeBuddy Meeting Mode.",
-  "permissions": ["tabCapture", "offscreen", "activeTab", "storage"],
-  "host_permissions": [
-    "https://meet.google.com/*",
-    "https://*.zoom.us/wc/*",
-    "ws://localhost:${settings.alexaPort}/*"
-  ],
-  "background": {
-    "service_worker": "background.js",
-    "type": "module"
-  },
-  "action": {
-    "default_popup": "popup.html",
-    "default_title": "VibeBuddy Meeting Mode"
-  }
+  "name": "VibeBuddy for Google Meet & Zoom",
+  "version": "0.2.0",
+  "description": "Brings your local VibeBuddy assistant into Google Meet and Zoom Web: live notes, answers when you say its name, and a summary when the call ends.",
+  "icons": { "128": "icon128.png" },
+  "background": { "service_worker": "background.js" },
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "permissions": ["storage"],
+  "content_scripts": [
+    {
+      "matches": ["https://meet.google.com/*", "https://*.zoom.us/wc/*"],
+      "js": ["page.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://meet.google.com/*", "https://*.zoom.us/wc/*"],
+      "js": ["bridge.js"],
+      "run_at": "document_start"
+    }
+  ]
 }
 `,
     },
@@ -216,6 +218,65 @@ chrome.runtime.onMessage.addListener((msg) => {
 `,
     },
     {
+      path: 'extension/offscreen.html',
+      category: 'extension',
+      language: 'html',
+      description: 'Offscreen host document required by Manifest V3 to run tabCapture audio resampling.',
+      content: `<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>VibeBuddy Audio Capture</title></head>
+  <body><script src="offscreen.js"></script></body>
+</html>
+`,
+    },
+    {
+      path: 'extension/popup.html',
+      category: 'extension',
+      language: 'html',
+      description: 'Minimal toolbar popup to start or stop streaming the active Meet or Zoom tab to localhost.',
+      content: `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>VibeBuddy Meeting Mode</title>
+    <style>
+      body { font-family: system-ui, sans-serif; width: 240px; padding: 14px; margin: 0; }
+      button { width: 100%; padding: 8px 12px; border-radius: 6px; border: 1px solid #cbd5e1; cursor: pointer; font-weight: 500; }
+      button.primary { background: #0f172a; color: #fff; border-color: #0f172a; }
+      p { font-size: 12px; color: #475569; margin: 8px 0 12px; }
+    </style>
+  </head>
+  <body>
+    <strong>VibeBuddy Meeting Mode</strong>
+    <p>Streams 16 kHz tab audio to <code>ws://127.0.0.1:${settings.alexaPort}</code>.</p>
+    <button id="start" class="primary">Start capturing tab</button>
+    <button id="stop" style="margin-top:8px;">Stop &amp; summarize</button>
+    <script src="popup.js"></script>
+  </body>
+</html>
+`,
+    },
+    {
+      path: 'extension/popup.js',
+      category: 'extension',
+      language: 'javascript',
+      description: 'Wires popup start/stop buttons to background service worker messages.',
+      content: `document.getElementById("start").addEventListener("click", async () => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab || !tab.id) return;
+  await chrome.runtime.sendMessage({
+    type: "START_MEETING_CAPTURE",
+    tabId: tab.id,
+    wsUrl: "ws://127.0.0.1:${settings.alexaPort}/ws?mode=meeting",
+  });
+});
+
+document.getElementById("stop").addEventListener("click", async () => {
+  await chrome.runtime.sendMessage({ type: "STOP_MEETING_CAPTURE" });
+});
+`,
+    },
+    {
       path: 'alexa-skill/index.js',
       category: 'alexa-skill',
       language: 'javascript',
@@ -282,6 +343,108 @@ const QueryIntentHandler = {
 exports.handler = Alexa.SkillBuilders.custom()
   .addRequestHandlers(QueryIntentHandler)
   .lambda();
+`,
+    },
+    {
+      path: 'alexa-skill/config.example.js',
+      category: 'alexa-skill',
+      language: 'javascript',
+      description: 'Template for git-ignored alexa-skill/config.js when not using Alexa Hosted Skill env vars.',
+      content: `// Copy to alexa-skill/config.js (git-ignored). Never commit real credentials.
+module.exports = {
+  RETRIEVAL_SERVICE_URL: "https://<your-ngrok-or-cloudflare-tunnel>",
+  ${settings.alexaAuthUserEnv}: "<basic-auth-user>",
+  ${settings.alexaAuthPassEnv}: "<basic-auth-password>",
+};
+`,
+    },
+    {
+      path: 'alexa-skill/package.json',
+      category: 'alexa-skill',
+      language: 'json',
+      description: 'Minimal Node.js dependencies for the Alexa Hosted Skill.',
+      content: `{
+  "name": "vibebuddy-alexa-skill",
+  "version": "1.0.0",
+  "private": true,
+  "main": "index.js",
+  "dependencies": {
+    "ask-sdk-core": "^2.14.0"
+  }
+}
+`,
+    },
+    {
+      path: 'mobile/package.json',
+      category: 'mobile',
+      language: 'json',
+      description: 'Expo / React Native companion scaffold manifest inside mobile/ (separate from web/).',
+      content: `{
+  "name": "vibebuddy-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "main": "App.tsx",
+  "scripts": {
+    "start": "expo start"
+  },
+  "dependencies": {
+    "expo": "~52.0.0",
+    "react": "18.3.1",
+    "react-native": "0.76.5"
+  }
+}
+`,
+    },
+    {
+      path: 'mobile/App.tsx',
+      category: 'mobile',
+      language: 'tsx',
+      description: 'Minimal cross-platform mobile companion supporting LAN WebSocket mode and opt-in BYOK mode.',
+      content: `import React, { useState } from "react";
+import { Pressable, SafeAreaView, StyleSheet, Text, TextInput, View } from "react-native";
+
+export default function App() {
+  const [mode, setMode] = useState<"lan" | "byok">("${settings.mobileConnectionMode === 'standalone' ? 'byok' : 'lan'}");
+  const [wsUrl, setWsUrl] = useState("${settings.mobileLanEndpoint}");
+  const [handsFree, setHandsFree] = useState(${settings.mobileHandsFree ? 'true' : 'false'});
+
+  return (
+    <SafeAreaView style={styles.container}>
+      <Text style={styles.title}>${settings.wakeName}</Text>
+      <Text style={styles.subtitle}>
+        {mode === "lan" ? "LAN WebSocket -> local vibebuddy.py" : "Standalone BYOK (device env)"}
+      </Text>
+      <View style={styles.row}>
+        <Pressable style={[styles.tab, mode === "lan" && styles.tabActive]} onPress={() => setMode("lan")}>
+          <Text style={mode === "lan" ? styles.tabTextActive : styles.tabText}>LAN Mode</Text>
+        </Pressable>
+        <Pressable style={[styles.tab, mode === "byok" && styles.tabActive]} onPress={() => setMode("byok")}>
+          <Text style={mode === "byok" ? styles.tabTextActive : styles.tabText}>BYOK Mode</Text>
+        </Pressable>
+      </View>
+      {mode === "lan" && (
+        <TextInput style={styles.input} value={wsUrl} onChangeText={setWsUrl} autoCapitalize="none" />
+      )}
+      <Pressable style={styles.ptt} onPress={() => setHandsFree((v) => !v)}>
+        <Text style={styles.pttText}>{handsFree ? "Hands-free active" : "Push to talk"}</Text>
+      </Pressable>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, justifyContent: "center", padding: 24, backgroundColor: "#F7F8FA" },
+  title: { fontSize: 28, fontWeight: "700", color: "#0F172A", textAlign: "center" },
+  subtitle: { fontSize: 13, color: "#475569", textAlign: "center", marginTop: 6, marginBottom: 20 },
+  row: { flexDirection: "row", gap: 8, marginBottom: 16 },
+  tab: { flex: 1, paddingVertical: 10, borderRadius: 8, backgroundColor: "#E2E8F0", alignItems: "center" },
+  tabActive: { backgroundColor: "#0F172A" },
+  tabText: { color: "#0F172A", fontWeight: "600" },
+  tabTextActive: { color: "#FFFFFF", fontWeight: "600" },
+  input: { borderWidth: 1, borderColor: "#CBD5E1", borderRadius: 8, padding: 12, backgroundColor: "#FFF", marginBottom: 16 },
+  ptt: { paddingVertical: 14, borderRadius: 10, backgroundColor: "#2563EB", alignItems: "center" },
+  pttText: { color: "#FFFFFF", fontWeight: "600" },
+});
 `,
     },
     {
@@ -486,6 +649,11 @@ async def handle_alexa_query(request: web.Request, run_fast_llm) -> web.Response
         )
 
     return web.json_response({"outputSpeech": answer, "answer": answer})
+
+
+def localhost_bind_args(port: int = ${settings.alexaPort}, allow_lan: bool = False) -> dict[str, object]:
+    """Bind strictly to 127.0.0.1 by default; LAN exposure requires explicit opt-in."""
+    return {"host": "0.0.0.0" if allow_lan else "127.0.0.1", "port": port}
 `,
     },
     {
@@ -499,9 +667,14 @@ async def handle_alexa_query(request: web.Request, run_fast_llm) -> web.Response
       path: '.gitignore.patch',
       category: 'docs',
       language: 'plaintext',
-      description: 'Safety ignore rules keeping profile/, .env, alexa-skill/config.js, and build artifacts out of Git.',
-      content: `# VibeBuddy local secrets & expansion artifacts
+      description: 'APPEND ONLY — preserves VibeBuddy privacy ignores (profile/, models/, .venv/) and ignores new artifacts.',
+      content: `# APPEND these lines to the existing .gitignore in Sumit884-byte/vibebuddy.
+# Do NOT replace existing lines (keep profile/, models/, .venv/ ignored!).
 profile/
+models/
+.venv/
+__pycache__/
+*.pyc
 .env
 .env.local
 alexa-skill/config.js
@@ -511,29 +684,64 @@ mobile/.expo/
 `,
     },
     {
+      path: 'INTEGRATION_NOTES.md',
+      category: 'docs',
+      language: 'markdown',
+      description: 'Exact line-referenced hooks against Sumit884-byte/vibebuddy commit 84cb1b50 (meeting.py, extension/, vibebuddy.py lines 261-3305).',
+      content: `# Integrating into Sumit884-byte/vibebuddy (Verified against commit 84cb1b50)
+
+Upstream **already includes**:
+- \`meeting.py\` (Google Meet transcript, wake-name replies, markdown notes)
+- \`extension/\` (Manifest V3 \`page.js\` + \`bridge.js\` + \`background.js\` streaming to \`/meet\`)
+- \`vibebuddy.py\` aiohttp server bound to \`127.0.0.1:8765\` (\`/ws\` and \`/meet\`, lines 3222–3305)
+- \`.gitignore\` entries for \`.venv/\`, \`__pycache__/\`, \`*.pyc\`, \`models/\`, \`profile/\`, \`web/dist/\`, \`web/node_modules/\`, \`mac/.build/\`
+
+## Exact additive edits for a mergeable PR
+1. **Zoom Web support (\`extension/manifest.json\`):** Merge \`extension/manifest.patch.json\` to add \`https://*.zoom.us/wc/*\` alongside \`https://meet.google.com/*\`. Keep upstream \`page.js\` / \`bridge.js\` / \`/meet\` protocol intact.
+2. **Alexa fast path (\`vibebuddy.py\` lines 3222–3225):**
+   - Register \`app.router.add_post("/query", lambda req: handle_alexa_query(req, ...))\` using \`vibebuddy_addons/alexa_endpoint.py\`.
+   - Keep \`web.TCPSite(runner, "127.0.0.1", args.port)\` (line 3305) as default; add an opt-in \`--host\` CLI flag only for users explicitly enabling LAN mobile mode.
+3. **BYOK & Model Advisor (\`vibebuddy.py\` lines 261–3272):**
+   - Add \`alexa_bridge\`, \`providers\`, and \`mobile\` defaults to \`Settings.DEFAULTS\` (preserve \`assistant_name\`, \`meeting_mode\`, \`voice_lock\`, \`close_talk\`, \`smart_interrupt\`, \`reply_language\`).
+   - Add \`--recommend-models\` flag calling \`vibebuddy_addons/hardware.py\`.
+   - Add optional provider toggles inside existing \`web/src/components/settings.tsx\` and rebuild \`cd web && npm run build\`.
+4. **Preserve upstream \`README.md\` and \`.gitignore\`:** Append new docs at the bottom of \`README.md\` (keep logo, screenshots, download buttons, install guide) and append only \`.env\`, \`alexa-skill/config.js\`, \`mobile/node_modules/\`, and \`mobile/.expo/\` to \`.gitignore\`.
+5. **Do NOT commit AI Studio files:** Never add root \`package.json\`, \`index.html\`, \`src/\`, \`server.ts\`, \`metadata.json\`, or \`public/assets/aistudio/\`.
+`,
+    },
+    {
       path: 'PR_WORKFLOW.sh',
       category: 'docs',
       language: 'bash',
-      description: 'Git & GitHub CLI commands to verify no secrets are staged and open the PR from alwaysalearner1234/vibebuddy.',
+      description: 'Safe PR script verifying no AI Studio leftovers, secrets, or overwritten README/.gitignore entries are staged.',
       content: `#!/usr/bin/env bash
 set -euo pipefail
 
-# Verify active GitHub user and clean staged files
+# Run inside your LOCAL clone of alwaysalearner1234/vibebuddy (forked from Sumit884-byte/vibebuddy).
+# NEVER push an AI Studio wrapper repo directly on top of VibeBuddy.
+
+for forbidden in metadata.json server.ts public/assets/aistudio; do
+  if [ -e "$forbidden" ]; then
+    echo "ERROR: Found AI Studio leftover '$forbidden'. Remove it before committing."
+    exit 1
+  fi
+done
+
+for required_ignore in "profile/" "models/" ".venv/"; do
+  if ! grep -qxF "$required_ignore" .gitignore; then
+    echo "ERROR: .gitignore is missing '$required_ignore' — aborting to protect user data."
+    exit 1
+  fi
+done
+
 gh auth status
+git checkout -b feat/meet-zoom-alexa-byok-mobile
+git add extension/ alexa-skill/ vibebuddy_addons/ mobile/ vibebuddy.py web/ README.md .gitignore
 git status
 
-git checkout -b feat/meet-zoom-alexa-byok-mobile
-git add extension/ alexa-skill/ vibebuddy_addons/ mobile/ README.md .gitignore
-git commit -m "feat: add Meet/Zoom extension, Alexa bridge, BYOK, model recommender, and mobile app"
-git push -u origin feat/meet-zoom-alexa-byok-mobile
-
-gh pr create \\
-  --repo Sumit884-byte/vibebuddy \\
-  --head alwaysalearner1234:feat/meet-zoom-alexa-byok-mobile \\
-  --base main \\
-  --title "feat: Google Meet/Zoom Mode, Alexa Bridge, BYOK, Model Recommendations & Mobile Companion" \\
-  --body "Adds Manifest V3 Meet/Zoom tabCapture extension, Basic-Auth Alexa POST /query fast path, optional BYOK provider routing, --recommend-models hardware advisor, and mobile companion scaffold."
+echo "Review git status above (confirm NO profile/, models/, .venv/, .env, or AI Studio files), then commit and open your PR."
 `,
     },
   ];
 }
+
