@@ -34,7 +34,8 @@ const GROUPS: { title: string; toggles: Toggle[] }[] = [
       { key: "math_code", label: "Math with code", hint: "For sums, percentages, bill splits, interest, dates and conversions it writes a few lines of Python and runs them, so the numbers come out exact. The code runs in a locked-down sandbox and shows up in the chat." },
       { key: "deep_thinking", label: "Think deeply", hint: "Reason step by step before answering hard questions (why, how, compare, maths, plans) or when you say “think carefully” / “soch ke batao”. Takes a few seconds longer." },
       { key: "learn_words", label: "Learn words by voice", hint: "“{name}, remember the name …” saves it." },
-      { key: "meeting_mode", label: "Google Meet", hint: "Join your Google Meet calls through the VibeBuddy browser extension (see extension/README.md). It says hello so everyone knows it's listening, answers out loud when someone says “{name}”, and saves notes with action items in Chats when the call ends. It can only talk while your mic is on in Meet." },
+      { key: "meeting_mode", label: "Google Meet & Zoom", hint: "Join your Google Meet and Zoom Web calls through the VibeBuddy browser extension (see extension/README.md). It says hello so everyone knows it's listening, answers out loud when someone says “{name}”, and saves notes with action items in Chats when the call ends. It can only talk while your mic is on in the call." },
+      { key: "alexa_enabled", label: "Alexa bridge (POST /query)", hint: "Enable the Basic-Auth-protected 5-second fast-path endpoint for alexa-skill/. Configure RETRIEVAL_AUTH_USER and RETRIEVAL_AUTH_PASS in your environment." },
       { key: "update_check", label: "Tell me about updates", hint: "Once a day, check GitHub for a new version and show a notice. It never installs anything by itself." },
     ],
   },
@@ -138,6 +139,34 @@ function HomeCity({ r }: { r: Buddy }) {
   )
 }
 
+function RecommendedModelsCard({ connected }: { connected: boolean }) {
+  const [info, setInfo] = useState<{ hardware: { os_name: string; ram_gb: number; nvidia_vram_gb: number }; preset: { tier: string; llm: string; whisper: string; tts: string; alexa_fast_llm: string; byok_recommended: boolean } } | null>(null)
+  useEffect(() => {
+    if (!connected) return
+    fetch("/api/recommend-models")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => data && setInfo(data))
+      .catch(() => {})
+  }, [connected])
+  if (!info) {
+    return <p className="text-xs text-muted-foreground">Run <code className="font-mono">uv run vibebuddy.py --recommend-models</code> to inspect your hardware preset.</p>
+  }
+  return (
+    <div className="space-y-1 rounded-md border p-3 text-xs">
+      <div className="font-medium">{info.preset.tier}</div>
+      <div className="text-muted-foreground">
+        {info.hardware.os_name} · {info.hardware.ram_gb} GB RAM{info.hardware.nvidia_vram_gb ? ` · ${info.hardware.nvidia_vram_gb} GB VRAM` : ""}
+      </div>
+      <div className="pt-1 font-mono text-[11px]">
+        LLM: {info.preset.llm} · Whisper: {info.preset.whisper} · TTS: {info.preset.tts}
+      </div>
+      <div className="text-muted-foreground">
+        Alexa 5s fast path: {info.preset.alexa_fast_llm} · BYOK {info.preset.byok_recommended ? "recommended" : "optional"}
+      </div>
+    </div>
+  )
+}
+
 function Row({ label, hint, children, disabled }: { label: string; hint: string; children: ReactNode; disabled?: boolean }) {
   return (
     <div className={`flex items-start justify-between gap-4 py-2 ${disabled ? "opacity-50" : ""}`}>
@@ -197,6 +226,39 @@ export function SettingsPanel({ r, prefs, setPrefs }: {
                 })}
               </section>
             ))}
+            <section className="space-y-3">
+              <h3 className="mb-1 text-xs font-medium tracking-wide text-muted-foreground uppercase">Recommended models</h3>
+              <RecommendedModelsCard connected={r.connected} />
+            </section>
+            <section className="space-y-3">
+              <h3 className="mb-1 text-xs font-medium tracking-wide text-muted-foreground uppercase">Providers &amp; BYOK</h3>
+              <p className="text-xs text-muted-foreground">
+                Local (Ollama + Whisper + Kokoro) is the default. Optional cloud providers read keys strictly from environment variables or git-ignored profile/settings.json.
+              </p>
+              {(["llm_provider", "stt_provider", "tts_provider"] as const).map((key) => (
+                <Row
+                  key={key}
+                  label={key === "llm_provider" ? "LLM provider" : key === "stt_provider" ? "STT provider" : "TTS provider"}
+                  hint={key === "llm_provider" ? "Default: local Ollama." : key === "stt_provider" ? "Default: local Whisper." : "Default: local Kokoro / Chatterbox."}
+                  disabled={!r.connected}
+                >
+                  <Select
+                    value={String(s[key] ?? "local")}
+                    onValueChange={(v) => r.setSettings({ [key]: v })}
+                    disabled={!r.connected}
+                  >
+                    <SelectTrigger size="sm" className="w-36"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="local">Local (default)</SelectItem>
+                      <SelectItem value="openai">OpenAI (BYOK)</SelectItem>
+                      <SelectItem value="anthropic">Anthropic (BYOK)</SelectItem>
+                      <SelectItem value="gemini">Gemini (BYOK)</SelectItem>
+                      <SelectItem value="groq">Groq (BYOK)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Row>
+              ))}
+            </section>
             <section>
               <h3 className="mb-1 text-xs font-medium tracking-wide text-muted-foreground uppercase">Display</h3>
               <Row label="Animations" hint="Particles, ripples and the glowing orb.">

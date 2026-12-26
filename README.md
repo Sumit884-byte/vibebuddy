@@ -176,3 +176,53 @@ Main files:
 ## Command-line flags
 
 `--llm`, `--whisper`, `--better-whisper`, `--voice`, `--speed`, `--silence-ms`, `--barge-in-ms`, `--barge-in-db`, `--voice-threshold`, `--port`, `--no-browser`. Run `uv run vibebuddy.py --help` for details. The Settings panel overrides `--voice`, `--speed` and `--silence-ms` once you change them there.
+
+## Extended Integrations (Zoom Web, Alexa Bridge, BYOK, Model Advisor & Mobile)
+
+Everything remains **local-first** and bound to `127.0.0.1:8765` by default.
+
+### Google Meet & Zoom Web (`extension/`)
+The existing Manifest V3 extension in `extension/` now matches both `https://meet.google.com/*` and `https://*.zoom.us/wc/*`, streaming audio to the existing `/meet` endpoint in `vibebuddy.py`.
+
+### Alexa Bridge (`alexa-skill/` + `POST /query`)
+1. Enable **Alexa bridge** in Settings (or set `"alexa_enabled": true` in `profile/settings.json`).
+2. Set `RETRIEVAL_AUTH_USER` and `RETRIEVAL_AUTH_PASS` in your environment.
+3. Expose port `8765` via HTTPS (`ngrok http 8765` or `cloudflared tunnel --url http://localhost:8765`).
+4. Deploy `alexa-skill/` and set `RETRIEVAL_SERVICE_URL`, `RETRIEVAL_AUTH_USER`, and `RETRIEVAL_AUTH_PASS` (or copy `alexa-skill/config.example.js` to git-ignored `alexa-skill/config.js`).
+
+### Hardware-Aware Model Recommendations (`--recommend-models`)
+```sh
+uv run vibebuddy.py --recommend-models
+```
+Checks OS/architecture (Apple Silicon vs. Intel vs. Windows/Linux), RAM, and NVIDIA VRAM (`nvidia-smi`) and prints the recommended Ollama, Whisper, TTS, and Alexa fast-path models. Also available via `GET /api/recommend-models` and the Settings panel.
+
+### Optional BYOK Providers (`providers.py`)
+Local Ollama + Whisper + Kokoro/Chatterbox remains the default. Optional cloud providers (`openai`, `anthropic`, `gemini`, `groq`) read keys strictly from environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`) or git-ignored `profile/settings.json`.
+
+### Mobile Companion (`mobile/`)
+Cross-platform React Native / Expo scaffold supporting:
+- **LAN Companion Mode:** run `uv run vibebuddy.py --host 0.0.0.0` explicitly on a trusted LAN.
+- **Standalone BYOK Mode:** connect directly from the device when away from your computer.
+
+### Architecture Diagrams
+
+```mermaid
+flowchart LR
+  Mic[16 kHz Mic / WS] --> Whisper[Whisper STT]
+  Whisper --> LLM[Ollama Local / Optional BYOK]
+  LLM --> TTS[Kokoro / Chatterbox TTS]
+```
+
+```mermaid
+flowchart LR
+  Tab[Google Meet / Zoom Web Tab] --> Ext[extension/ page.js + bridge.js]
+  Ext --> MeetWS[vibebuddy.py /meet]
+  MeetWS --> Notes[profile/meetings/*.md]
+```
+
+```mermaid
+flowchart LR
+  Echo[Echo Device] --> Skill[alexa-skill/ AMAZON.SearchQuery]
+  Skill --> Tunnel[ngrok / Cloudflare Tunnel]
+  Tunnel --> Query[POST /query Basic Auth, 5s Budget]
+```

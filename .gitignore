@@ -22,3 +22,12 @@ mac/.build/
 
 # macOS
 .DS_Store
+
+# Local env & optional expansion artifacts
+.env
+.env.local
+alexa-skill/config.js
+extension/dist/
+mobile/node_modules/
+mobile/.expo/
+

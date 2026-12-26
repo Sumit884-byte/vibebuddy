@@ -32,10 +32,13 @@ from pathlib import Path
 
 import numpy as np
 
+import alexa_bridge
 import bengali_tts
 import expressive
+import hardware
 import mathcode
 import meeting
+import providers
 import search
 import updates
 import webrtcvad
@@ -300,6 +303,13 @@ class Settings:
         "dynamic_turns": True,
         "update_check": True,
         "regional_model": True,       # a stronger model for Bengali, Tamil, Telugu… when installed         # tell you when a new version is out (never auto-installs)        # end your turn when you sound finished, not after a fixed pause
+        # Alexa bridge (opt-in; localhost POST /query with HTTP Basic Auth and 5s budget)
+        "alexa_enabled": False,
+        "alexa_timeout_s": 5.0,
+        # Optional BYOK provider routing (local Ollama + Whisper + Kokoro stays default)
+        "llm_provider": "local",
+        "stt_provider": "local",
+        "tts_provider": "local",
     }
 
     def __init__(self, overrides: dict):
@@ -327,6 +337,10 @@ class Settings:
                 continue
             elif key == "home_city":
                 value = " ".join(str(value).split())[:80]
+            elif key in ("llm_provider", "stt_provider", "tts_provider"):
+                value = str(value).lower().strip()
+                if value not in ("local", "openai", "anthropic", "gemini", "groq"):
+                    continue
             elif key == "assistant_name":
                 value = " ".join(str(value).split())[:30]
                 if not value:
@@ -3219,9 +3233,34 @@ def make_app(hub: Hub, brain: Brain, listener: Listener, speaker: Speaker,
         # Never cache the page itself, or an update keeps showing the old interface.
         return web.FileResponse(WEB_DIST / "index.html", headers={"Cache-Control": "no-cache"})
 
+    async def alexa_query_handler(request):
+        def _fast_answer(query: str) -> str:
+            resp = brain.client.chat(
+                model=brain.llm,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            f"You are {ASSISTANT_NAME}, answering a quick voice question from Alexa. "
+                            "Reply in 1-2 short plain sentences under 45 words. No markdown or lists."
+                        ),
+                    },
+                    {"role": "user", "content": query},
+                ],
+                think=False,
+            )
+            return resp["message"]["content"]
+
+        return await alexa_bridge.handle_alexa_query(request, brain.settings, _fast_answer)
+
+    async def recommend_handler(_request):
+        return web.json_response(hardware.recommendation_dict())
+
     app = web.Application()
     app.router.add_get("/ws", ws_handler)
     app.router.add_get("/meet", meet_handler)
+    app.router.add_post("/query", alexa_query_handler)
+    app.router.add_get("/api/recommend-models", recommend_handler)
     if WEB_DIST.exists():
         app.router.add_get("/", index)
         app.router.add_static("/", WEB_DIST)
@@ -3269,8 +3308,16 @@ def main() -> None:
     p.add_argument("--voice-threshold", type=float, default=0.45,
                    help="How closely a voice must match yours once the assistant has learned it (0-1)")
     p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--host", default="127.0.0.1",
+                   help="Bind address (defaults to 127.0.0.1; pass 0.0.0.0 only for LAN mobile companion)")
+    p.add_argument("--recommend-models", action="store_true",
+                   help="Print hardware-aware model recommendations and exit")
     p.add_argument("--no-browser", action="store_true", help="Don't open the browser")
     args = p.parse_args()
+
+    if args.recommend_models:
+        print(hardware.format_recommendation(*hardware.recommend_models()))
+        return
 
     if not WEB_DIST.exists():
         log("setup", "web/dist not found: run `cd web && npm run build`, or use `npm run dev`")
@@ -3302,7 +3349,7 @@ def main() -> None:
         hub.loop = asyncio.get_running_loop()
         runner = web.AppRunner(make_app(hub, brain, listener, speaker, meet))
         await runner.setup()
-        await web.TCPSite(runner, "127.0.0.1", args.port).start()
+        await web.TCPSite(runner, args.host, args.port).start()
         url = f"http://localhost:{args.port}"
         log("ready", f"open {url} and press Start")
         if not args.no_browser and WEB_DIST.exists():
