@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "VibeBuddy for Google Meet",
+  "version": "0.1.0",
+  "description": "Brings your local VibeBuddy assistant into Google Meet: live notes, answers when you say its name, and a summary when the call ends.",
+  "icons": { "128": "icon128.png" },
+  "background": { "service_worker": "background.js" },
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "permissions": ["storage"],
+  "content_scripts": [
+    {
+      "matches": ["https://meet.google.com/*"],
+      "js": ["page.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://meet.google.com/*"],
+      "js": ["bridge.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

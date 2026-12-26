@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1640" viewBox="0 0 2400 1640" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#140f20"/><stop offset="1" stop-color="#0a0810"/></linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#c084fc" stop-opacity="0.55"/><stop offset="1" stop-color="#c084fc" stop-opacity="0"/></radialGradient>
+    <linearGradient id="orb" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#f0abfc"/><stop offset="1" stop-color="#c7d2fe"/></linearGradient>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e9d5ff"/></marker>
+    <style>
+      .n{fill:#1c1530;stroke:#8b5cf6;stroke-width:3}
+      .io{fill:#2a1d12;stroke:#f59e0b;stroke-width:3}
+      .net{fill:#0f1d24;stroke:#38bdf8;stroke-width:3;stroke-dasharray:12 8}
+      .t{fill:#f5f3ff;font-size:44px;font-weight:700;text-anchor:middle}
+      .s{fill:#c4b5fd;font-size:30px;text-anchor:middle}
+      .l{fill:#e9d5ff;font-size:30px;font-style:italic}
+      .e{stroke:#e9d5ff;stroke-width:4;fill:none}
+      .d{stroke:#e9d5ff;stroke-width:4;fill:none;stroke-dasharray:6 10;stroke-linecap:round}
+    </style>
+  </defs>
+  <rect width="2400" height="1640" fill="url(#bg)"/>
+
+  <!-- title with orb -->
+  <circle cx="1420" cy="120" r="80" fill="url(#glow)"/>
+  <circle cx="1420" cy="120" r="34" fill="url(#orb)"/>
+  <text x="1490" y="122" fill="#f5f3ff" font-size="66" font-weight="800">VibeBuddy architecture</text>
+  <text x="1492" y="174" fill="#a78bfa" font-size="32">Runs on your computer; only three small things go online</text>
+
+  <!-- mic -->
+  <rect class="io" x="120" y="60" width="560" height="190" rx="28"/>
+  <text class="t" x="400" y="138">Mic</text>
+  <text class="s" x="400" y="186">16 kHz, echo-cancelled</text>
+  <text class="s" x="400" y="224">(app window)</text>
+
+  <!-- engine container -->
+  <rect x="60" y="320" width="2280" height="1000" rx="40" fill="#160f24" fill-opacity="0.7" stroke="#c084fc" stroke-width="3" stroke-opacity="0.6"/>
+  <text x="2290" y="378" fill="#d8b4fe" font-size="34" font-weight="700" text-anchor="end">vibebuddy.py (aiohttp, on your computer)</text>
+
+  <!-- row 1 -->
+  <rect class="n" x="120" y="420" width="560" height="190" rx="28"/>
+  <text class="t" x="400" y="505">Speech detection</text>
+  <text class="s" x="400" y="552">WebRTC VAD + Silero VAD</text>
+
+  <rect class="n" x="880" y="420" width="560" height="190" rx="28"/>
+  <text class="t" x="1160" y="505">Speaker ID</text>
+  <text class="s" x="1160" y="552">sherpa-onnx</text>
+
+  <rect class="n" x="1640" y="420" width="640" height="190" rx="28"/>
+  <text class="t" x="1960" y="490">Whisper turbo</text>
+  <text class="s" x="1960" y="536">MLX on Apple Silicon,</text>
+  <text class="s" x="1960" y="574">faster-whisper elsewhere</text>
+
+  <!-- row 2 -->
+  <rect class="n" x="880" y="760" width="560" height="190" rx="28"/>
+  <text class="t" x="1160" y="845">Whisper large-v3</text>
+  <text class="s" x="1160" y="892">more accurate</text>
+
+  <rect class="n" x="1640" y="760" width="640" height="190" rx="28" stroke="#e879f9" stroke-width="4"/>
+  <text class="t" x="1960" y="845">Qwen3 8B</text>
+  <text class="s" x="1960" y="892">runs in Ollama, thinks when needed</text>
+
+  <!-- row 3 -->
+  <rect class="n" x="880" y="1080" width="560" height="200" rx="28"/>
+  <text class="t" x="1160" y="1150">Voice</text>
+  <text class="s" x="1160" y="1198">Chatterbox (laughs, moods;</text>
+  <text class="s" x="1160" y="1236">Apple Silicon) or Kokoro TTS</text>
+
+  <rect class="n" x="1640" y="1080" width="640" height="200" rx="28"/>
+  <text class="t" x="1960" y="1146">Tools</text>
+  <text class="s" x="1960" y="1192">sandboxed Python maths, web search,</text>
+  <text class="s" x="1960" y="1230">weather, remember_word</text>
+
+  <!-- app window events -->
+  <rect class="n" x="120" y="760" width="560" height="190" rx="28" stroke-dasharray="14 8"/>
+  <text class="t" x="400" y="835">Live view</text>
+  <text class="s" x="400" y="882">transcript, thoughts,</text>
+  <text class="s" x="400" y="920">searches, code cards</text>
+
+  <!-- outside: speakers + internet -->
+  <rect class="io" x="880" y="1420" width="560" height="140" rx="28"/>
+  <text class="t" x="1160" y="1505">Speakers</text>
+
+  <rect class="net" x="1640" y="1420" width="640" height="140" rx="28"/>
+  <text class="t" x="1960" y="1482" fill="#e0f2fe">Internet (only these)</text>
+  <text class="s" x="1960" y="1528" fill="#7dd3fc">web search, weather, update check</text>
+
+  <!-- edges -->
+  <path class="e" d="M400,250 V412" marker-end="url(#a)"/>
+  <text class="l" x="420" y="300">WebSocket</text>
+  <path class="e" d="M680,515 H872" marker-end="url(#a)"/>
+  <path class="e" d="M1440,515 H1632" marker-end="url(#a)"/>
+  <path class="e" d="M2120,610 V752" marker-end="url(#a)"/>
+  <path class="d" d="M1800,610 V680 H1160 V752" marker-end="url(#a)"/>
+  <text class="l" x="1210" y="666">misheard? re-check</text>
+  <path class="d" d="M1440,855 H1632" marker-end="url(#a)"/>
+  <path class="e" d="M2120,958 V1072" marker-start="url(#a)" marker-end="url(#a)"/>
+  <path class="e" d="M1800,950 V1010 H1160 V1072" marker-end="url(#a)"/>
+  <path class="d" d="M1640,900 H1560 V990 H400 V958" marker-end="url(#a)"/>
+  <path class="e" d="M1160,1280 V1412" marker-end="url(#a)"/>
+  <text class="l" x="1180" y="1370">streamed, sentence by sentence</text>
+  <path class="d" d="M1960,1280 V1412" marker-end="url(#a)"/>
+</svg>

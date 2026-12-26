@@ -1,0 +1,22 @@
+[project]
+name = "vibebuddy"
+version = "1.0.4"
+description = "Local, always-listening voice assistant with web search, for macOS, Windows and Linux"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "numpy",
+    "aiohttp",
+    "webrtcvad-wheels",
+    # Hearing: MLX on Apple Silicon, faster-whisper everywhere else.
+    "mlx-whisper; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "faster-whisper>=1.1; sys_platform != 'darwin' or platform_machine != 'arm64'",
+    "ollama>=0.5",
+    "ddgs",
+    "kokoro-onnx",
+    # Expressive voice (laughs, sighs, moods, Hindi) on Apple Silicon; Kokoro elsewhere.
+    "mlx-audio>=0.6.13; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sherpa-onnx",
+    # The Mac window for app.py; Windows and Linux open the UI in an Edge/Chrome app window.
+    "pywebview; sys_platform == 'darwin'",
+    "trafilatura>=2.4.0",
+]
